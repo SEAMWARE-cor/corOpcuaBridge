@@ -206,7 +206,7 @@ attrPatch() {
 # assetChannels - one line per AssetChannel: endpoint, status, counters - and why, when it is dormant
 #
 assetChannels() {
-  curl -s "localhost:$OPCUA_PORT/ngsi-ld/v1/assetChannels" | python3 -c 'import sys, json
+  curl -s "localhost:$OPCUA_PORT/ngsi-ld/ex/v1/assetChannels" | python3 -c 'import sys, json
 for c in sorted(json.load(sys.stdin), key=lambda c: c["channelTarget"]):
   line = "%s %s modelsIn=%s valuesIn=%s valuesRefused=%s entitiesWritten=%s" % (c["channelTarget"], c["status"], c.get("modelsIn"), c.get("valuesIn"), c.get("valuesRefused"), c.get("entitiesWritten"))
   print(line if c["status"] == "available" else "%s - %s" % (line, c.get("statusReason")))'
@@ -218,7 +218,7 @@ for c in sorted(json.load(sys.stdin), key=lambda c: c["channelTarget"]):
 # channels - one line per Channel: endpoint, status, counters - and why, when it is dormant
 #
 channels() {
-  curl -s "localhost:$OPCUA_PORT/ngsi-ld/v1/channels" | python3 -c 'import sys, json
+  curl -s "localhost:$OPCUA_PORT/ngsi-ld/ex/v1/channels" | python3 -c 'import sys, json
 for c in sorted(json.load(sys.stdin), key=lambda c: c["channelTarget"]):
   line = "%s %s samplesIn=%s samplesOut=%s" % (c["channelTarget"], c["status"], c.get("samplesIn"), c.get("samplesOut"))
   print(line if c["status"] == "available" else "%s - %s" % (line, c.get("statusReason")))'
