@@ -26,6 +26,15 @@ jobs:
 
     env:
       SEAMWARE_PLUGIN_DIR: /opt/seamware/plugins
+      COR_MONGO_HOST: mongo                           # the service below, by its name: the job runs in a container
+
+    #
+    # MongoDB, for the one test that runs the broker on mongoc (bridge_opcua_crud): Bridges made over the API are
+    # stored, and mongoc is the store that keeps them. The other tests run on ramDB. coraine's CI image of it
+    #
+    services:
+      mongo:
+        image: quay.io/seamware/mongo-rs:2026-12-04-393fb58
 
     steps:
       - name: Install open62541
