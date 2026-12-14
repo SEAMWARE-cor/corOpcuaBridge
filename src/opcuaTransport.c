@@ -318,6 +318,7 @@ typedef struct Endpoint
   char*               lastWritten;                    // the JSON of the last value written: its echo is not a sample
   bool                refused;                        // the server has no such node, or it is no Variable/Object
   BridgeDirection     direction;                      // a model's: Both - its Variables are written to (write-back)
+  bool                deleted;                        // the broker stopped carrying it: found no more, freed by the client's thread (OpDel)
   struct Endpoint*    next;
 } Endpoint;
 
@@ -333,6 +334,7 @@ typedef struct ModelVar
   char*               nodeId;                         // as text - what the broker publishes on
   UA_NodeId           id;
   char*               endpoint;                       // the model's root
+  const void*         ownerP;                         // its Endpoint - one deleted and added again is another
   const UA_DataType*  dataType;                       // NULL: not a type a value converts to
   bool                writable;                       // its AccessLevel has CurrentWrite
   char*               lastWritten;                    // the JSON of the last value written: its echo is not a sample
@@ -351,6 +353,8 @@ typedef struct ItemContext
   char*   nodeId;                                     // the monitored Variable, as text (a model's values name it)
   bool    model;                                      // a variable of a model: { "values": [ ... ] }
   bool    first;                                      // the first notification: the value at creation - skipped for a model (the model has it)
+  const void* ownerP;                                 // its Endpoint
+  UA_UInt32   monitoredItemId;                        // on the server - deleted with its Endpoint (OpDel)
   struct ItemContext* next;
 } ItemContext;
 
@@ -390,6 +394,7 @@ typedef struct Op
   OpType      type;
   char*       endpoint;
   InventoryReq* invP;                                 // OpInventory
+  Endpoint*   endpointP;                              // OpDel: the Endpoint deleted - out of the list, to be freed
   char*       executionId;                            // OpCall - endpoint the object, json the input
   UA_NodeId   objectId;                               // OpCall
   UA_NodeId   methodId;                               // OpCall
@@ -473,7 +478,7 @@ static Endpoint* endpointFind(OpcuaConn* cnP, const char* name)
 {
   for (Endpoint* eP = cnP->endpoints; eP != NULL; eP = eP->next)
   {
-    if (strcmp(eP->name, name) == 0)
+    if ((eP->deleted == false) && (strcmp(eP->name, name) == 0))
       return eP;
   }
 
@@ -501,9 +506,9 @@ static ModelVar* modelVarFind(OpcuaConn* cnP, const char* nodeId)
 
 // -----------------------------------------------------------------------------
 //
-// modelVarsDrop - the Variables of a model (NULL: of every model) - under mutex
+// modelVarsDrop - the Variables of a model, its Endpoint (NULL: of every model) - under mutex
 //
-static void modelVarsDrop(OpcuaConn* cnP, const char* endpoint)
+static void modelVarsDrop(OpcuaConn* cnP, const void* ownerP)
 {
   ModelVar** prevPP = &cnP->modelVars;
 
@@ -511,7 +516,7 @@ static void modelVarsDrop(OpcuaConn* cnP, const char* endpoint)
   {
     ModelVar* mvP = *prevPP;
 
-    if ((endpoint != NULL) && (strcmp(mvP->endpoint, endpoint) != 0))
+    if ((ownerP != NULL) && (mvP->ownerP != ownerP))
     {
       prevPP = &mvP->next;
       continue;
@@ -546,7 +551,10 @@ static char** endpointNames(OpcuaConn* cnP)
   int    n     = 0;
 
   for (Endpoint* eP = cnP->endpoints; (eP != NULL) && (names != NULL); eP = eP->next)
-    names[n++] = strdup(eP->name);
+  {
+    if (eP->deleted == false)
+      names[n++] = strdup(eP->name);
+  }
 
   pthread_mutex_unlock(&cnP->mutex);
   return names;
@@ -730,14 +738,15 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
 //
 // monitor - a monitored item on a Variable, for an endpoint
 //
-static bool monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, const char* endpoint, const char* nodeId, bool model)
+static bool monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, Endpoint* ownerP, const char* nodeId, bool model)
 {
   ItemContext* icP = (ItemContext*) calloc(1, sizeof(ItemContext));
 
   if (icP == NULL)
     return false;
 
-  icP->endpoint = strdup(endpoint);
+  icP->ownerP   = ownerP;
+  icP->endpoint = strdup(ownerP->name);
   icP->nodeId   = strdup(nodeId);
   icP->model    = model;
   icP->first    = true;
@@ -751,6 +760,8 @@ static bool monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, const char* endpoi
   UA_MonitoredItemCreateResult result = UA_Client_MonitoredItems_createDataChange(cnP->client, cnP->subscriptionId, UA_TIMESTAMPSTORETURN_BOTH,
                                                                                     request, icP, dataChange, NULL);
   bool ok = (result.statusCode == UA_STATUSCODE_GOOD);
+
+  icP->monitoredItemId = result.monitoredItemId;
 
   if (ok == false)
     COR_W("opcua '%s': no monitored item on '%s' (%s)", cnP->alias, nodeId, UA_StatusCode_name(result.statusCode));
@@ -1582,7 +1593,7 @@ static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
   if (w.writeBack == true)
   {
     pthread_mutex_lock(&cnP->mutex);
-    modelVarsDrop(cnP, eP->name);
+    modelVarsDrop(cnP, eP);
 
     for (int ix = 0; ix < w.variables; ix++)
     {
@@ -1593,6 +1604,7 @@ static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
 
       mvP->nodeId   = nodeIdText(&w.variableV[ix]);
       mvP->endpoint = strdup(eP->name);
+      mvP->ownerP   = eP;
       mvP->dataType = w.typeV[ix];
       mvP->writable = w.writableV[ix];
       UA_NodeId_copy(&w.variableV[ix], &mvP->id);
@@ -1621,7 +1633,7 @@ static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
 
     if (idText != NULL)
     {
-      monitor(cnP, &w.variableV[ix], eP->name, idText, true);
+      monitor(cnP, &w.variableV[ix], eP, idText, true);
       free(idText);
     }
   }
@@ -1667,7 +1679,7 @@ static void endpointSetup(OpcuaConn* cnP, Endpoint* eP)
 
     UA_NodeId_clear(&dataTypeId);
 
-    if (monitor(cnP, &eP->nodeId, eP->name, eP->name, false) == false)
+    if (monitor(cnP, &eP->nodeId, eP, eP->name, false) == false)
       return;
   }
   else if (nodeClass == UA_NODECLASS_OBJECT)
@@ -1904,6 +1916,7 @@ static void inventoriesRefuse(OpcuaConn* cnP)
 
 
 static void callRun(OpcuaConn* cnP, Op* opP);                       // below, with what converts a call's arguments
+static void endpointDrop(OpcuaConn* cnP, Endpoint* eP);   // below, with opcuaTransportEndpointDel
 
 
 
@@ -1990,6 +2003,14 @@ static void opsRun(OpcuaConn* cnP)
         notConnected(cnP, opP->invP->err, sizeof(opP->invP->err));
 
       inventoryDone(cnP, opP->invP);
+      opFree(opP);
+      opP = nextP;
+      continue;
+    }
+
+    if (opP->type == OpDel)
+    {
+      endpointDrop(cnP, opP->endpointP);
       opFree(opP);
       opP = nextP;
       continue;
@@ -2439,15 +2460,97 @@ int opcuaTransportEndpointAdd(OpcuaConn* cnP, const char* endpoint, BridgeDirect
 
 // -----------------------------------------------------------------------------
 //
-// opcuaTransportEndpointDel - the broker does not call it yet (Channels come from the file)
+// opcuaTransportEndpointDel - on a broker thread: the Endpoint marked deleted - found no more, so the same endpoint
+// may be added again at once - and handed to the client's thread, which deletes its monitored items and frees it
+// (endpointDrop): the client's thread may be using it right now
 //
 int opcuaTransportEndpointDel(OpcuaConn* cnP, const char* endpoint)
 {
+  Op* opP = (Op*) calloc(1, sizeof(Op));
+
+  if (opP == NULL)
+    return BRIDGE_ERR;
+
+  opP->type = OpDel;
+  UA_Variant_init(&opP->value);
+
   pthread_mutex_lock(&cnP->mutex);
-  bool found = (endpointFind(cnP, endpoint) != NULL);
+
+  Endpoint* eP = endpointFind(cnP, endpoint);
+
+  if (eP == NULL)
+  {
+    pthread_mutex_unlock(&cnP->mutex);
+    free(opP);
+    return BRIDGE_NOT_FOUND;
+  }
+
+  eP->deleted    = true;
+  opP->endpointP = eP;
+
+  if (cnP->opsTail == NULL)
+    cnP->opsHead = opP;
+  else
+    cnP->opsTail->next = opP;
+
+  cnP->opsTail = opP;
+
+  pthread_mutex_unlock(&cnP->mutex);
+  return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// endpointDrop - the client's thread: a deleted Endpoint's monitored items deleted on the server, its model's
+// Variables forgotten, and the Endpoint out of the list and freed
+//
+static void endpointDrop(OpcuaConn* cnP, Endpoint* eP)
+{
+  ItemContext** prevPP = &cnP->items;
+
+  while (*prevPP != NULL)
+  {
+    ItemContext* icP = *prevPP;
+
+    if (icP->ownerP != eP)
+    {
+      prevPP = &icP->next;
+      continue;
+    }
+
+    //
+    // Synchronous: once it returns, no notification of the item calls dataChange with its context
+    //
+    if ((cnP->connected == true) && (icP->monitoredItemId != 0))
+      UA_Client_MonitoredItems_deleteSingle(cnP->client, cnP->subscriptionId, icP->monitoredItemId);
+
+    *prevPP = icP->next;
+    free(icP->endpoint);
+    free(icP->nodeId);
+    free(icP);
+  }
+
+  pthread_mutex_lock(&cnP->mutex);
+
+  modelVarsDrop(cnP, eP);
+
+  for (Endpoint** ePP = &cnP->endpoints; *ePP != NULL; ePP = &(*ePP)->next)
+  {
+    if (*ePP == eP)
+    {
+      *ePP = eP->next;
+      break;
+    }
+  }
+
   pthread_mutex_unlock(&cnP->mutex);
 
-  return (found == true) ? BRIDGE_UNSUPPORTED : BRIDGE_NOT_FOUND;
+  free(eP->name);
+  free(eP->lastWritten);
+  UA_NodeId_clear(&eP->nodeId);
+  free(eP);
 }
 
 
