@@ -14,6 +14,8 @@
 #   OPCUA_SERVER       the tests' OPC UA server (default: test/opcuaTestServer in this repo - `make server`)
 #   OPCUA_SERVER_PORT  its port (default 14840 - clear of a real server on 4840)
 #   OPCUA_TEST_DIR     scratch directory: the bridge configuration, the server's fifo and writes, the pids and logs
+#   OPCUA_DB_ARGS      the broker's database options (default: --database ramDB). A test of Bridges made over the API
+#                      sets mongoc - the store that keeps them - on COR_MONGO_HOST:COR_MONGO_PORT (default localhost:27017)
 #
 OPCUA_REPO="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 OPCUA_BROKER="${OPCUA_BROKER:-coraine}"
@@ -22,6 +24,9 @@ OPCUA_PLUGIN="${OPCUA_PLUGIN:-$OPCUA_REPO/opcua.so}"
 OPCUA_SERVER="${OPCUA_SERVER:-$OPCUA_REPO/test/opcuaTestServer}"
 OPCUA_SERVER_PORT="${OPCUA_SERVER_PORT:-14840}"
 OPCUA_TEST_DIR="${OPCUA_TEST_DIR:-/tmp/opcua-bridge-test}"
+OPCUA_DB_ARGS="${OPCUA_DB_ARGS:---database ramDB}"
+COR_MONGO_HOST="${COR_MONGO_HOST:-localhost}"
+COR_MONGO_PORT="${COR_MONGO_PORT:-27017}"
 
 
 # -----------------------------------------------------------------------------
@@ -34,7 +39,7 @@ brokerStart() {
   brokerStop
 
   "$OPCUA_BROKER" --port "$OPCUA_PORT" --pretty-print 2 --httpEndpoint "http://localhost:$OPCUA_PORT" \
-                 --database ramDB --bridges "$OPCUA_PLUGIN" --bridgeConfig "$OPCUA_TEST_DIR/bridges.json" "$@" \
+                 $OPCUA_DB_ARGS --bridges "$OPCUA_PLUGIN" --bridgeConfig "$OPCUA_TEST_DIR/bridges.json" "$@" \
                  > "$OPCUA_TEST_DIR/broker.log" 2>&1 &
   echo $! > "$OPCUA_TEST_DIR/broker.pid"
 
@@ -71,6 +76,15 @@ brokerStop() {
   done
   kill -9 "$pid" 2>/dev/null
   rm -f "$pidFile"
+}
+
+
+# -----------------------------------------------------------------------------
+#
+# mongoDrop <database> - a mongoc test's database gone (mongosh, on COR_MONGO_HOST:COR_MONGO_PORT)
+#
+mongoDrop() {
+  mongosh --host "$COR_MONGO_HOST" --port "$COR_MONGO_PORT" --quiet --eval 'db.dropDatabase()' "$1" > /dev/null 2>&1
 }
 
 

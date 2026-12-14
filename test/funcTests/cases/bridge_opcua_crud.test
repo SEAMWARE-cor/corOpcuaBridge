@@ -1,0 +1,274 @@
+#
+# FILE            bridge_opcua_crud.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Bridges made over the broker's API (POST /ngsi-ld/ex/v1/bridges, bridge ABI 17): each its own OPC UA connection,
+# to the server of its bridgeOptions - { "server": { ... } }, the file's "opcua" member without "ngsild".
+#
+# plc2 is a second client of the tests' server, beside the plugin's own Bridge (the file's): each Bridge's Channels
+# follow the server, each under its own name; a write goes out through plc2; an AssetChannel on plc2 registers its
+# methods as opcua://plc2/<object>/<method>, and such a Call runs on plc2's connection. A Channel deleted and made
+# again is carried again. A PATCH reconnects plc2 - to a port where nothing answers: its Channels dormant, saying
+# so; back: available again. A PATCH the plugin refuses leaves plc2 as it was. After a DELETE nothing of plc2 is
+# carried.
+#
+# Bridges are stored: the broker runs on mongoc here (COR_MONGO_HOST:COR_MONGO_PORT), its database dropped before
+# and after.
+#
+--NAME--
+opcua bridge - Bridges made over the API: their own connections, Channels, AssetChannel methods, PATCH and DELETE
+
+--TAGS--
+bridge opcua crud
+
+--INIT--
+rm -rf "${OPCUA_TEST_DIR:?}"
+mkdir -p "$OPCUA_TEST_DIR"
+mongoDrop opcuaCrudTest
+cat > $OPCUA_TEST_DIR/bridges.json <<J
+{ "opcua": { "server": { "url": "opc.tcp://localhost:$OPCUA_SERVER_PORT", "publishingIntervalMs": 100, "samplingIntervalMs": 50 },
+             "ngsild": { "defaultEntity": false, "topics": {
+               "ns=2;s=Tank1.Level": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "level" } } } } }
+J
+serverStart
+OPCUA_DB_ARGS="--database mongoc --dbHost $COR_MONGO_HOST --dbPort $COR_MONGO_PORT --dbName opcuaCrudTest" brokerStart
+
+--RUN--
+X="http://localhost:$OPCUA_PORT/ngsi-ld/ex/v1"
+B="http://localhost:$OPCUA_PORT/ngsi-ld/v1"
+P=urn:ngsi-ld:PressType:Press17
+
+post() {  # post <collection> <body> - the status, and the detail of an error
+  curl -s -w "\n%{http_code}\n" "$X/$1" -H 'Content-Type: application/json' -d "$2" > "$OPCUA_TEST_DIR/post.out"
+  tail -1 "$OPCUA_TEST_DIR/post.out"
+  head -n -1 "$OPCUA_TEST_DIR/post.out" | python3 -c 'import sys, json
+t = sys.stdin.read().strip()
+if t: print(json.loads(t).get("detail"))'
+}
+patchBridge() {  # patchBridge <body>
+  curl -s -w "\n%{http_code}\n" -X PATCH "$X/bridges/urn:ngsi-ld:ContextBridge:plc2" -H 'Content-Type: application/json' -d "$1" > "$OPCUA_TEST_DIR/patch.out"
+  tail -1 "$OPCUA_TEST_DIR/patch.out"
+  head -n -1 "$OPCUA_TEST_DIR/patch.out" | python3 -c 'import sys, json
+t = sys.stdin.read().strip()
+if t: print(json.loads(t).get("detail"))'
+}
+plc2Options() {  # plc2Options <port> - bridgeOptions to the server on that port
+  echo "{ \"bridgeOptions\": { \"server\": { \"url\": \"opc.tcp://localhost:$1\", \"publishingIntervalMs\": 100, \"samplingIntervalMs\": 50 } } }"
+}
+bridgeChannels() {  # every Channel: its Bridge, endpoint, status (or why not available) and counters
+  curl -s "$X/channels" | python3 -c 'import sys, json
+for c in sorted(json.load(sys.stdin), key=lambda c: (c["bridgeId"], c["channelTarget"])):
+  why = "" if c["status"] == "available" else " - %s" % c.get("statusReason")
+  print(c["bridgeId"].split(":")[-1], c["channelTarget"], c["status"], "samplesIn=%s samplesOut=%s%s" % (c.get("samplesIn"), c.get("samplesOut"), why))'
+}
+channelPost() {  # channelPost <id> <endpoint> <entity> <attribute>
+  post channels "{ \"id\": \"urn:ngsi-ld:Channel:$1\", \"type\": \"Channel\", \"bridgeId\": \"urn:ngsi-ld:ContextBridge:plc2\",
+                   \"channelTarget\": \"$2\", \"channelKind\": \"topic\", \"channelDirection\": \"both\",
+                   \"entity\": { \"id\": \"$3\", \"type\": \"Tank\" }, \"entityAttribute\": \"$4\" }"
+}
+
+
+echo "01. POST Bridge plc2, plugin opcua, a second client of the tests' server - 201; GET: available"
+echo "==============================================================================================="
+post bridges "{ \"id\": \"urn:ngsi-ld:ContextBridge:plc2\", \"type\": \"ContextBridge\", \"plugin\": \"opcua\", $(plc2Options $OPCUA_SERVER_PORT | sed 's/^{ //; s/ }$//') }"
+curl -s "$X/bridges/urn:ngsi-ld:ContextBridge:plc2" | python3 -c 'import sys, json; b = json.load(sys.stdin); print(b["plugin"], b["status"], json.dumps(b["bridgeOptions"], sort_keys=True))'
+echo
+echo
+
+
+echo "02. Channels on plc2: Tank1.Level -> Tank:P2 level, Tank1.Setpoint -> Tank:P2 setpoint - 201; their values read"
+echo "=============================================================================================================="
+channelPost P2L "ns=2;s=Tank1.Level"    urn:ngsi-ld:Tank:P2 level
+channelPost P2S "ns=2;s=Tank1.Setpoint" urn:ngsi-ld:Tank:P2 setpoint
+entityAwait urn:ngsi-ld:Tank:P2 level '"level": 1.5'
+entityGet urn:ngsi-ld:Tank:P2 level,setpoint keyValues
+echo
+echo
+
+
+echo "03. The level changes on the server - both Bridges' entities follow, each Channel counting its own samples"
+echo "========================================================================================================="
+deviceSet "ns=2;s=Tank1.Level" 2.25 2026-10-17T10:00:05Z
+entityAwait urn:ngsi-ld:Tank:P2 level '"level": 2.25'
+entityAwait urn:ngsi-ld:Tank:T1 level '"level": 2.25'
+bridgeChannels
+echo
+echo
+
+
+echo "04. PATCH Tank:P2 setpoint 70 - written to the server through plc2"
+echo "=================================================================="
+attrPatch urn:ngsi-ld:Tank:P2 setpoint '{"value": 70}'
+deviceAwaitWrite "ns=2;s=Tank1.Setpoint" 70
+echo
+echo
+
+
+echo "05. An AssetChannel on plc2, Press17 - its methods registered as opcua://plc2/<object>/<method>; setSpeed 12.5"
+echo "    called on plc2's connection: its output the previous speed"
+echo "=============================================================================================================="
+post assetChannels "{ \"type\": \"AssetChannel\", \"bridgeId\": \"urn:ngsi-ld:ContextBridge:plc2\", \"channelTarget\": \"ns=2;s=Press17\", \"assetEntities\": \"natural\" }"
+entityAwait $P mode '"mode": "auto"'
+for i in $(seq 1 50); do curl -s "$B/serviceRegistrations" | grep -q 'P17.SetSpeed' && break; sleep 0.1; done
+curl -s "$B/serviceRegistrations" | python3 -c 'import sys, json
+for r in sorted(json.load(sys.stdin), key=lambda r: r["endpoint"]): print(r["serviceInformation"]["serviceName"] if isinstance(r.get("serviceInformation"), dict) else r.get("serviceInformation"), r["endpoint"])'
+curl -s -w "\n%{http_code}\n" "$B/entities/$P/services/SetSpeed" -H 'Content-Type: application/json' -d '{"speed": 12.5, "ramp": true}'
+deviceAwaitWrite "call ns=2;s=P17.SetSpeed" "12.5 true"
+echo
+echo
+
+
+echo "06. DELETE Channel P2L, then POST it again - carried again: a level change reaches Tank:P2"
+echo "=========================================================================================="
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$X/channels/urn:ngsi-ld:Channel:P2L"
+channelPost P2L "ns=2;s=Tank1.Level" urn:ngsi-ld:Tank:P2 level
+deviceSet "ns=2;s=Tank1.Level" 3.5 2026-10-17T10:00:10Z
+entityAwait urn:ngsi-ld:Tank:P2 level '"level": 3.5'
+bridgeChannels
+echo
+echo
+
+
+echo "07. PATCH plc2 to a port where no server answers - 204; its Channels dormant, saying why; the file's Bridge carries on"
+echo "======================================================================================================================"
+patchBridge "$(plc2Options 14899)"
+for i in $(seq 1 50); do bridgeChannels | grep -q "plc2 ns=2;s=Tank1.Level dormant" && break; sleep 0.1; done
+bridgeChannels
+echo
+echo
+
+
+echo "08. PATCH plc2 with no server - 400, the plugin's reason; plc2 as it was: its options still port 14899"
+echo "======================================================================================================"
+patchBridge '{ "bridgeOptions": { "publishingIntervalMs": 100 } }'
+curl -s "$X/bridges/urn:ngsi-ld:ContextBridge:plc2" | python3 -c 'import sys, json; print(json.load(sys.stdin)["bridgeOptions"]["server"]["url"])'
+echo
+echo
+
+
+echo "09. PATCH plc2 back to the tests' server - 204; its Channels available again, a level change reaches Tank:P2"
+echo "==========================================================================================================="
+patchBridge "$(plc2Options $OPCUA_SERVER_PORT)"
+for i in $(seq 1 50); do bridgeChannels | grep -q "plc2 ns=2;s=Tank1.Level available" && break; sleep 0.1; done
+deviceSet "ns=2;s=Tank1.Level" 4.75 2026-10-17T10:00:15Z
+entityAwait urn:ngsi-ld:Tank:P2 level '"level": 4.75'
+entityGet urn:ngsi-ld:Tank:P2 level keyValues
+echo
+echo
+
+
+echo "10. DELETE plc2 - 204, its Channels and AssetChannel with it; a level change reaches Tank:T1 only"
+echo "================================================================================================"
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$X/bridges/urn:ngsi-ld:ContextBridge:plc2"
+bridgeChannels
+curl -s "$X/assetChannels" | python3 -c 'import sys, json; print(len(json.load(sys.stdin)), "AssetChannels")'
+deviceSet "ns=2;s=Tank1.Level" 6 2026-10-17T10:00:20Z
+entityAwait urn:ngsi-ld:Tank:T1 level '"level": 6'
+sleep 0.5
+entityGet urn:ngsi-ld:Tank:P2 level keyValues
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+mongoDrop opcuaCrudTest
+rm -f "${OPCUA_TEST_DIR:?}/bridges.json" "$OPCUA_TEST_DIR/server.cmd"       # the logs stay, for a failure
+
+--EXPECT--
+01. POST Bridge plc2, plugin opcua, a second client of the tests' server - 201; GET: available
+===============================================================================================
+201
+opcua available {"server": {"publishingIntervalMs": 100, "samplingIntervalMs": 50, "url": "opc.tcp://localhost:14840"}}
+
+
+02. Channels on plc2: Tank1.Level -> Tank:P2 level, Tank1.Setpoint -> Tank:P2 setpoint - 201; their values read
+==============================================================================================================
+201
+201
+{
+  "id": "urn:ngsi-ld:Tank:P2",
+  "level": 1.5,
+  "setpoint": 0,
+  "type": "Tank"
+}
+
+
+03. The level changes on the server - both Bridges' entities follow, each Channel counting its own samples
+=========================================================================================================
+opcua ns=2;s=Tank1.Level available samplesIn=2 samplesOut=0
+plc2 ns=2;s=Tank1.Level available samplesIn=2 samplesOut=0
+plc2 ns=2;s=Tank1.Setpoint available samplesIn=1 samplesOut=0
+
+
+04. PATCH Tank:P2 setpoint 70 - written to the server through plc2
+==================================================================
+204
+ns=2;s=Tank1.Setpoint 70
+
+
+05. An AssetChannel on plc2, Press17 - its methods registered as opcua://plc2/<object>/<method>; setSpeed 12.5
+    called on plc2's connection: its output the previous speed
+==============================================================================================================
+201
+Log opcua://plc2/ns=2;s=Press17/ns=2;s=P17.Log
+SetSpeed opcua://plc2/ns=2;s=Press17/ns=2;s=P17.SetSpeed
+Start opcua://plc2/ns=2;s=Press17/ns=2;s=P17.Start
+Stop opcua://plc2/ns=2;s=Press17/ns=2;s=P17.Stop
+{
+  "previous": 0
+}
+
+200
+call ns=2;s=P17.SetSpeed 12.5 true
+
+
+06. DELETE Channel P2L, then POST it again - carried again: a level change reaches Tank:P2
+==========================================================================================
+204
+201
+opcua ns=2;s=Tank1.Level available samplesIn=3 samplesOut=0
+plc2 ns=2;s=Tank1.Level available samplesIn=1 samplesOut=0
+plc2 ns=2;s=Tank1.Setpoint available samplesIn=1 samplesOut=1
+
+
+07. PATCH plc2 to a port where no server answers - 204; its Channels dormant, saying why; the file's Bridge carries on
+======================================================================================================================
+204
+opcua ns=2;s=Tank1.Level available samplesIn=3 samplesOut=0
+plc2 ns=2;s=Tank1.Level dormant samplesIn=1 samplesOut=0 - the OPC UA server opc.tcp://localhost:14899 cannot be reached (BadConnectionRejected)
+plc2 ns=2;s=Tank1.Setpoint dormant samplesIn=1 samplesOut=1 - the OPC UA server opc.tcp://localhost:14899 cannot be reached (BadConnectionRejected)
+
+
+08. PATCH plc2 with no server - 400, the plugin's reason; plc2 as it was: its options still port 14899
+======================================================================================================
+400
+bridge plugin 'opcua' would not take the new bridgeOptions of 'plc2': bridgeOptions.server is missing - { "server": { "url": "opc.tcp://<host>:<port>" } }
+opc.tcp://localhost:14899
+
+
+09. PATCH plc2 back to the tests' server - 204; its Channels available again, a level change reaches Tank:P2
+===========================================================================================================
+204
+{
+  "id": "urn:ngsi-ld:Tank:P2",
+  "level": 4.75,
+  "type": "Tank"
+}
+
+
+10. DELETE plc2 - 204, its Channels and AssetChannel with it; a level change reaches Tank:T1 only
+================================================================================================
+204
+opcua ns=2;s=Tank1.Level available samplesIn=4 samplesOut=0
+0 AssetChannels
+{
+  "id": "urn:ngsi-ld:Tank:P2",
+  "level": 4.75,
+  "type": "Tank"
+}
+
+

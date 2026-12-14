@@ -36,7 +36,7 @@ it makes the Channels and AssetChannels; `server` is this plugin's.
 
 | `server` member | |
 |---|---|
-| `url` | the server, `opc.tcp://<host>:<port>` - mandatory |
+| `url` | the server, `opc.tcp://<host>:<port>` - mandatory when there is a `server` |
 | `publishingIntervalMs` | the subscription's publishing interval (default 500) |
 | `samplingIntervalMs` | each monitored item's sampling interval (default 250) |
 | `security`, `user` | the SecureChannel and the user - below; none: SecurityPolicy None, anonymous |
@@ -130,6 +130,32 @@ by itself ([AssetChannels § 4](https://github.com/SEAMWARE/coraine/blob/main/do
 
 `channelInfo` takes no keys yet: one is refused, and the Channel is dormant.
 
+Without a `server` member the plugin's own Bridge has no connection: it carries nothing (a channel naming it is
+dormant, saying so), and the Bridges are those made over the API, below.
+
+### More Bridges - over the broker's API
+
+The file's Bridge (alias `opcua`) is one server. Another server, or another client of the same one, is a
+Bridge made over the broker's API (`POST /ngsi-ld/ex/v1/bridges`, bridge ABI 17): its own connection, client
+thread and endpoints. Its `bridgeOptions` is the file's `opcua` member without `ngsild` - `server` with all of
+the above, `security` and `user` included:
+
+```json
+{ "id": "urn:ngsi-ld:ContextBridge:plc2", "type": "ContextBridge", "plugin": "opcua",
+  "bridgeOptions": { "server": { "url": "opc.tcp://plc2.acme.example:4840", "publishingIntervalMs": 500 } } }
+```
+
+- `server` is mandatory; one that cannot be used (no `url`, a security configuration that is refused, a
+  file that cannot be read) is a 400 with the reason. A server that is not up is not refused: its channels
+  are dormant until it answers, as for the file's Bridge.
+- Channels, DataChannels and AssetChannels name it as their `bridgeId`. An AssetChannel's methods are
+  registered as `opcua://plc2/<object NodeId>/<method NodeId>` - the Bridge's name first - and such a
+  Service Execution runs on that Bridge's connection. The file's Bridge's stay `opcua://<object>/<method>`.
+- A `PATCH` of `bridgeOptions` makes the new connection first (options that cannot be used leave the Bridge
+  as it was), then closes the old one; the broker hands the Bridge's channels over again. A method Call
+  queued or in flight on the old connection ends `failed`. A `DELETE` closes the connection.
+- The log lines name the Bridge: `opcua 'plc2': ...`.
+
 ## Behaviour
 
 - **One thread owns the client.** It connects, browses, subscribes, reads and writes; the broker's calls
@@ -140,6 +166,8 @@ by itself ([AssetChannels § 4](https://github.com/SEAMWARE/coraine/blob/main/do
 - **Why an endpoint is dormant** is on `GET /ngsi-ld/ex/v1/channels` (and `/assetChannels`): not a NodeId,
   a node the server does not have, a node that is neither a Variable nor an Object, a server that cannot be
   reached (bridge ABI 12, `channelStatusIn`).
+- **A deleted channel** is let go of at once (the same endpoint can be carried again right away); the client's
+  thread deletes its monitored items on the server.
 - **No echo.** The bridge's own Write comes back from the server as a change; it is not taken in as a
   sample.
 - **A model** is cut at 10,000 nodes and at depth 16, and says so in the log.
@@ -172,8 +200,12 @@ Starts the tests' OPC UA server (`test/opcuaTestServer.c`: a press and a tank, i
 its values changed and its Writes recorded by the tests; secure, with certificates and a password it makes
 for the run, for the security test) on port 14840, and `coraine` (from `PATH`) on port
 19026 with ramDB, loading `./opcua.so` by path, and runs `test/funcTests/cases/*.test` with corTest.
-`OPCUA_BROKER`, `OPCUA_PORT`, `OPCUA_SERVER`, `OPCUA_SERVER_PORT` and `OPCUA_TEST_DIR` override; the logs
-are in `/tmp/opcua-bridge-test/`.
+`OPCUA_BROKER`, `OPCUA_PORT`, `OPCUA_SERVER`, `OPCUA_SERVER_PORT`, `OPCUA_TEST_DIR` and `OPCUA_DB_ARGS`
+override; the logs are in `/tmp/opcua-bridge-test/`.
+
+`bridge_opcua_crud` (Bridges made over the API) runs the broker on mongoc, the store that keeps Bridges:
+MongoDB on `COR_MONGO_HOST`:`COR_MONGO_PORT` (default `localhost:27017`), its database `opcuaCrudTest`
+dropped before and after.
 
 ## Running
 
