@@ -50,8 +50,8 @@
 // A secure mode without a trust list is refused, unless "trustAny": true says to accept any server
 // certificate - which is logged as what it is. A password is never logged.
 //
-// @return false, the reason logged: the configuration asks for something wrong, or a file cannot be read
+// @return false, the reason in why: the configuration asks for something wrong, or a file cannot be read
 //
-extern bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP);
+extern bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP, char* why, int whySize);
 
 #endif  // COROPCUABRIDGE_OPCUASECURITY_H_

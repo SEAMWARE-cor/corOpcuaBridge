@@ -17,8 +17,10 @@ every example below is real output, from the test server this repository ships (
 
 ## 1. What the bridge does
 
-The bridge (`opcua.so`) is a plugin of the coraine broker: an OPC UA **client** of **one** OPC UA
-server. The broker loads it when started with `--bridges opcua`, and reads which nodes to carry from its
+The bridge (`opcua.so`) is a plugin of the coraine broker: an OPC UA **client**. Its own Bridge, `opcua`, is a
+client of the server its bridge configuration names; more servers - or more clients of one - are Bridges made
+over the broker's API (`POST /ngsi-ld/ex/v1/bridges`, the README's "More Bridges"), each its own connection.
+The broker loads it when started with `--bridges opcua`, and reads which nodes to carry from its
 bridge configuration file (`--bridgeConfig`). It connects, reads, browses, subscribes to changes and
 writes - and the broker turns all of it into NGSI-LD entities: stored, queried, subscribed to and kept
 in history like any entity a client writes.
@@ -201,7 +203,8 @@ Read it as:
 - **Unit1's HasEffect reference is a Relationship** `hasEffect`, to the press's entity.
 - **The press's dictionary entry is its `semanticId`**; a Variable with one has a `semanticId`
   sub-Property on its attribute.
-- **The method `Start` makes nothing** (section 9).
+- **The method `Start`** becomes a service of the press: calling the service calls the method (Service
+  Execution - its Service Registration's endpoint is `opcua://ns=2;s=Press17/ns=2;s=P17.Start`).
 
 ### 5.3 Which nodes become entities - `entities`
 
@@ -279,8 +282,11 @@ What a **container that is not an entity** (a folder, a folded Object) becomes i
 - **The structure** - a model is read when the bridge connects, and again after a reconnect: new nodes
   appear then. A node that is gone is **left alone** in the broker: a server restarting must not wipe what
   was read, and the last values stay readable.
-- **Writes** - none: an AssetChannel is read-only. A client may still PATCH such an attribute in the
-  broker (nothing owns it), and the next value from the server replaces it.
+- **Writes** - with `"channelDirection": "both"` a client's write to an attribute made from a Variable goes to
+  that Variable first - a Write, the value converted to its DataType - and is stored only when the bridge takes
+  it: a Variable the server does not let be written is a 422, a value that does not fit its DataType a 400.
+  Without it the AssetChannel is read-only towards the server: a client may still PATCH such an attribute in
+  the broker, and the next value from the server replaces it.
 
 ## 6. Security
 
@@ -438,16 +444,12 @@ pick.
 
 ## 9. What it does not do yet
 
-- **Methods** - an OPC UA Method makes nothing yet. They are to become services of their entity (NGSI-LD
-  Service Execution): calling the service calls the method.
-- **Writing to an AssetChannel** - its attributes are read-only towards the server (5.6).
 - **Arrays and structured values** on a Write (section 4); a structured value (an ExtensionObject) is read
   as `null`.
 - **A user certificate** (X.509 identity token), certificate folders instead of file lists, a certificate
   the bridge makes for itself.
 - **Per-node settings** (`channelInfo`): one sampling interval (`samplingIntervalMs`) and one publishing
   interval (`publishingIntervalMs`) for all, in `server`.
-- **More than one server** per broker.
 - Events and alarms, historical access.
 
 ## 10. Testing it against your own server
