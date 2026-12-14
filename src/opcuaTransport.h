@@ -44,6 +44,15 @@
 
 // -----------------------------------------------------------------------------
 //
+// OpcuaConn - one Bridge's connection (opcuaTransportOpen): the plugin's own Bridge, or one made over the broker's
+// API. Its callbacks below are told which Bridge, by its name
+//
+typedef struct OpcuaConn OpcuaConn;
+
+
+
+// -----------------------------------------------------------------------------
+//
 // OpcuaReceiveFunc - what the transport calls when a value or a model arrives on an endpoint
 //
 // Called on the TRANSPORT's own thread, never on a broker thread. json is the transport's: borrowed for
@@ -52,7 +61,7 @@
 // @param timeNs  when the value was produced, nanoseconds since the epoch (a Variable's SourceTimestamp) -
 //                0 for a model: its nodes carry their own times
 //
-typedef void (*OpcuaReceiveFunc)(const char* endpoint, const char* json, int64_t timeNs);
+typedef void (*OpcuaReceiveFunc)(const char* bridgeName, const char* endpoint, const char* json, int64_t timeNs);
 
 
 
@@ -63,7 +72,7 @@ typedef void (*OpcuaReceiveFunc)(const char* endpoint, const char* json, int64_t
 // From the transport's thread: the server cannot be reached (available false), is back (true), has no
 // such node (false).
 //
-typedef void (*OpcuaStatusFunc)(const char* endpoint, bool available, const char* reason);
+typedef void (*OpcuaStatusFunc)(const char* bridgeName, const char* endpoint, bool available, const char* reason);
 
 
 
@@ -74,34 +83,37 @@ typedef void (*OpcuaStatusFunc)(const char* endpoint, bool available, const char
 // From the transport's thread. ok: the method's output (an object, each output argument by its name; NULL:
 // the method has none); not ok: why, one line for a person. Borrowed for the duration of the call.
 //
-typedef void (*OpcuaCallFunc)(const char* executionId, bool ok, const char* outputJson, const char* why);
+typedef void (*OpcuaCallFunc)(const char* bridgeName, const char* executionId, bool ok, const char* outputJson, const char* why);
 
 
 
 // -----------------------------------------------------------------------------
 //
-// opcuaTransportOpen - bring the transport up
+// opcuaTransportOpen - bring a Bridge's connection up
 //
 // Starts the client's thread, which connects without the broker waiting for it: a server that is not up
 // yet makes the endpoints dormant, with the reason, until it is.
 //
-// @param serverP    the "server" object of this bridge's member of the --bridgeConfig file:
+// @param alias      the Bridge's name - its callbacks' bridgeName
+// @param fileBridge the plugin's own Bridge: its operations' URLs are opcua://<object>/<method>; any other
+//                   Bridge's are opcua://<alias>/<object>/<method>
+// @param serverP    the "server" object of this bridge's member of the --bridgeConfig file, or of a Bridge's bridgeOptions:
 //                   { "url": "opc.tcp://host:4840", "publishingIntervalMs": 500, "samplingIntervalMs": 250 }.
 //                   Read during the call and not kept.
 // @param receiveF   where arriving values and models go
 // @param statusF    where an endpoint's status goes
 //
-// @return BRIDGE_OK, or BRIDGE_ERR (no url) with the reason logged
+// @return the connection, or NULL with why in errBuf: no url, a security configuration that cannot be used
 //
-extern int opcuaTransportOpen(CorNode* serverP, OpcuaReceiveFunc receiveF, OpcuaStatusFunc statusF);
+extern OpcuaConn* opcuaTransportOpen(const char* alias, bool fileBridge, CorNode* serverP, OpcuaReceiveFunc receiveF, OpcuaStatusFunc statusF, char* errBuf, int errBufLen);
 
 
 
 // -----------------------------------------------------------------------------
 //
-// opcuaTransportClose - take it down; returns once no thread of the transport can call receiveF
+// opcuaTransportClose - take a connection down and free it; returns once no thread of it can call receiveF
 //
-extern void opcuaTransportClose(void);
+extern void opcuaTransportClose(OpcuaConn* cnP);
 
 
 
@@ -113,7 +125,7 @@ extern void opcuaTransportClose(void);
 //
 // @return BRIDGE_OK, BRIDGE_BAD_INPUT (not a NodeId) or BRIDGE_ERR
 //
-extern int opcuaTransportEndpointAdd(const char* endpoint, BridgeDirection direction, const char** whyP);
+extern int opcuaTransportEndpointAdd(OpcuaConn* cnP, const char* endpoint, BridgeDirection direction, const char** whyP);
 
 
 
@@ -121,7 +133,7 @@ extern int opcuaTransportEndpointAdd(const char* endpoint, BridgeDirection direc
 //
 // opcuaTransportEndpointDel - stop carrying an endpoint; BRIDGE_OK or BRIDGE_NOT_FOUND
 //
-extern int opcuaTransportEndpointDel(const char* endpoint);
+extern int opcuaTransportEndpointDel(OpcuaConn* cnP, const char* endpoint);
 
 
 
@@ -139,14 +151,15 @@ extern int opcuaTransportEndpointDel(const char* endpoint);
 //         written), BRIDGE_ERR (the endpoint is not ready: not connected, not read yet),
 //         BRIDGE_NOT_FOUND (not an endpoint of this bridge, nor a Variable of a model that writes back)
 //
-extern int opcuaTransportSend(const char* endpoint, const char* json);
+extern int opcuaTransportSend(OpcuaConn* cnP, const char* endpoint, const char* json);
 
 
 
 // -----------------------------------------------------------------------------
 //
 // opcuaTransportCall - call a method: a Service Execution whose registration's endpoint is
-// opcua://<object NodeId>/<method NodeId>, each NodeId as OPC UA writes it ('%' escapes a '/' in it)
+// opcua://<object NodeId>/<method NodeId>, each NodeId as OPC UA writes it ('%' escapes a '/' in it) - the
+// Bridge's name taken out of it already, for a Bridge other than the plugin's own (opcuaTransportBridgeOf)
 //
 // Called on a BROKER thread: the URL is read here, the Call queued to the client's thread, which reads the
 // method's InputArguments and OutputArguments, converts the execution input (an object, a member per input
@@ -156,7 +169,7 @@ extern int opcuaTransportSend(const char* endpoint, const char* json);
 //
 // @return BRIDGE_OK (queued), BRIDGE_NOT_FOUND (not an opcua:// URL of an object and a method), BRIDGE_ERR
 //
-extern int opcuaTransportCall(const char* url, const char* executionId, const char* inputJson);
+extern int opcuaTransportCall(OpcuaConn* cnP, const char* url, const char* executionId, const char* inputJson);
 
 
 
@@ -177,7 +190,17 @@ extern void opcuaTransportCallFunc(OpcuaCallFunc callF);
 //
 // @return BRIDGE_OK, BRIDGE_NOT_FOUND (no such node), BRIDGE_ERR (not connected, timed out) - errBuf says why
 //
-extern int opcuaTransportInventory(const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen);
+extern int opcuaTransportInventory(OpcuaConn* cnP, const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// opcuaTransportBridgeOf - the Bridge an opcua:// URL names: opcua://<alias>/<object>/<method> - the alias into
+// aliasBuf, *restP the URL without it (opcua://<object>/<method>, in restBuf). false: the URL names none - the
+// plugin's own Bridge's (a NodeId always has a '=', an alias never)
+//
+extern bool opcuaTransportBridgeOf(const char* url, char* aliasBuf, int aliasBufLen, char* restBuf, int restBufLen);
 
 
 

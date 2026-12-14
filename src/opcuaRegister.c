@@ -34,7 +34,8 @@
 #include <stdbool.h>                                  // bool
 #include <stdio.h>                                    // fopen, fread, fseek, ftell
 #include <stdlib.h>                                   // malloc, free
-#include <string.h>                                   // strdup
+#include <string.h>                                   // strdup, strcmp
+#include <pthread.h>                                  // pthread_rwlock_*
 
 #include "corLog/corLog.h"                            // COR_E, COR_W
 #include "corAlloc/CorAlloc.h"                        // CorAlloc
@@ -58,9 +59,32 @@
 
 // -----------------------------------------------------------------------------
 //
-// The broker's side of the seam - kept from init() until close()
+// The broker's side of the seam - kept from init() until close(); read by the transport's threads (atomic)
 //
 static const BridgeBroker* brokerP = NULL;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// The Bridges: the plugin's own (alias "opcua", from the --bridgeConfig file - NULL: the file names no server)
+// and those made over the broker's API (bridgeAdd, bridge ABI 17), each its own connection
+//
+// A Bridge made over the API is an OpcuaBridge - the handle the broker keeps. A PATCH (bridgeUpdate) swaps its
+// connection. The broker lets no call into the instance through while it does (BridgeInstance's callLock), but a
+// Service Execution finds its Bridge by its URL, not through the broker's instance: bridgeLock - held shared while
+// a Call is queued, exclusive while a Bridge's connection is swapped or the Bridge removed.
+//
+typedef struct OpcuaBridge
+{
+  char*                alias;
+  OpcuaConn*           connP;
+  struct OpcuaBridge*  next;
+} OpcuaBridge;
+
+static OpcuaConn*        fileConn   = NULL;
+static OpcuaBridge*      bridgeList = NULL;
+static pthread_rwlock_t  bridgeLock = PTHREAD_RWLOCK_INITIALIZER;
 
 
 
@@ -69,8 +93,8 @@ static const BridgeBroker* brokerP = NULL;
 // opcuaReceive - the transport delivered a value: hand it to the broker
 //
 // On the transport's thread. The broker sets up its own per-request state inside sampleIn and takes
-// its own locks - the plugin prepares nothing. "opcua" is this bridge's alias: the broker finds the
-// Channel by (alias, endpoint).
+// its own locks - the plugin prepares nothing. bridgeName is the Bridge's alias ("opcua" for the plugin's own):
+// the broker finds the Channel by (alias, endpoint).
 //
 // BRIDGE_NOT_FOUND is not an error: nothing claims the endpoint. BRIDGE_BAD_INPUT is a payload that is
 // not JSON - the broker has logged it and dropped the value.
@@ -79,15 +103,17 @@ static const BridgeBroker* brokerP = NULL;
 // never a buffer it reads again: coraine up to 0.4.0 parses the text IN PLACE, although the contract
 // says the plugin's text is left alone.
 //
-static void opcuaReceive(const char* endpoint, const char* json, int64_t timeNs)
+static void opcuaReceive(const char* bridgeName, const char* endpoint, const char* json, int64_t timeNs)
 {
-  if (brokerP == NULL)
+  const BridgeBroker* bP = __atomic_load_n(&brokerP, __ATOMIC_ACQUIRE);
+
+  if (bP == NULL)
     return;
 
-  int r = brokerP->sampleIn("opcua", endpoint, json, timeNs);
+  int r = bP->sampleIn(bridgeName, endpoint, json, timeNs);
 
   if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
-    COR_W("opcua: the value on '%s' was not taken (%d)", endpoint, r);
+    COR_W("opcua '%s': the value on '%s' was not taken (%d)", bridgeName, endpoint, r);
 }
 
 
@@ -97,12 +123,15 @@ static void opcuaReceive(const char* endpoint, const char* json, int64_t timeNs)
 // opcuaStatus - the transport says whether an endpoint can be carried, and why not: GET /ngsi-ld/ex/v1/channels
 // (or /assetChannels) shows it - the server cannot be reached, has no such node, is back
 //
-static void opcuaStatus(const char* endpoint, bool available, const char* reason)
+static void opcuaStatus(const char* bridgeName, const char* endpoint, bool available, const char* reason)
 {
 #if BRIDGE_ABI_VERSION >= 12
-  if ((brokerP != NULL) && (brokerP->abiVersion >= 12) && (brokerP->channelStatusIn != NULL))
-    brokerP->channelStatusIn("opcua", endpoint, (available == true) ? BridgeChannelAvailable : BridgeChannelDormant, reason);
+  const BridgeBroker* bP = __atomic_load_n(&brokerP, __ATOMIC_ACQUIRE);
+
+  if ((bP != NULL) && (bP->abiVersion >= 12) && (bP->channelStatusIn != NULL))
+    bP->channelStatusIn(bridgeName, endpoint, (available == true) ? BridgeChannelAvailable : BridgeChannelDormant, reason);
 #else
+  (void) bridgeName;
   (void) endpoint;
   (void) available;
   (void) reason;
@@ -117,15 +146,17 @@ static void opcuaStatus(const char* endpoint, bool available, const char* reason
 // opcuaCallEnded - a method's Call has ended: the Service Execution completed (the output arguments by name)
 // or failed (why, in a ProblemDetails). On the transport's thread
 //
-static void opcuaCallEnded(const char* executionId, bool ok, const char* outputJson, const char* why)
+static void opcuaCallEnded(const char* bridgeName, const char* executionId, bool ok, const char* outputJson, const char* why)
 {
-  if ((brokerP == NULL) || (brokerP->abiVersion < 11) || (brokerP->serviceUpdateIn == NULL))
+  const BridgeBroker* bP = __atomic_load_n(&brokerP, __ATOMIC_ACQUIRE);
+
+  if ((bP == NULL) || (bP->abiVersion < 11) || (bP->serviceUpdateIn == NULL))
     return;
 
   int r;
 
   if (ok == true)
-    r = brokerP->serviceUpdateIn("opcua", executionId, "completed", NULL, outputJson, NULL);
+    r = bP->serviceUpdateIn(bridgeName, executionId, "completed", NULL, outputJson, NULL);
   else
   {
     CorAlloc ka;
@@ -146,12 +177,12 @@ static void opcuaCallEnded(const char* executionId, bool ok, const char* outputJ
     if (fits == true)
       corJsonFastRender(pdP, pd);
 
-    r = brokerP->serviceUpdateIn("opcua", executionId, "failed", NULL, NULL, (fits == true) ? pd : NULL);
+    r = bP->serviceUpdateIn(bridgeName, executionId, "failed", NULL, NULL, (fits == true) ? pd : NULL);
     corAllocBufferReset(&ka, false);
   }
 
   if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
-    COR_W("opcua: the broker did not take the end of execution '%s' (%d)", executionId, r);
+    COR_W("opcua '%s': the broker did not take the end of execution '%s' (%d)", bridgeName, executionId, r);
 }
 
 
@@ -162,9 +193,33 @@ static void opcuaCallEnded(const char* executionId, bool ok, const char* outputJ
 // opcua://<object NodeId>/<method NodeId> - the method called on the object, the execution input its
 // input arguments by name. On a broker thread: queued, the outcome reported later (opcuaCallEnded)
 //
+// opcua://<alias>/<object NodeId>/<method NodeId> is a method of the server of Bridge <alias> - one made over the
+// broker's API: its models' operations are named so
+//
 static int opcuaServiceExecute(const char* url, const char* executionId, const char* inputJson)
 {
-  return opcuaTransportCall(url, executionId, inputJson);
+  char alias[128];
+  char rest[2048];
+  int  r = BRIDGE_NOT_FOUND;
+
+  pthread_rwlock_rdlock(&bridgeLock);
+
+  if (opcuaTransportBridgeOf(url, alias, sizeof(alias), rest, sizeof(rest)) == true)
+  {
+    for (OpcuaBridge* obP = bridgeList; obP != NULL; obP = obP->next)
+    {
+      if (strcmp(obP->alias, alias) == 0)
+      {
+        r = opcuaTransportCall(obP->connP, rest, executionId, inputJson);
+        break;
+      }
+    }
+  }
+  else if (fileConn != NULL)
+    r = opcuaTransportCall(fileConn, url, executionId, inputJson);
+
+  pthread_rwlock_unlock(&bridgeLock);
+  return r;
 }
 
 
@@ -258,7 +313,26 @@ static int opcuaInit(const char* configFile, const BridgeBroker* _brokerP)
   opcuaTransportCallFunc(opcuaCallEnded);
 #endif
 
-  int r = opcuaTransportOpen(serverP, opcuaReceive, opcuaStatus);
+  //
+  // No "server": no connection of the plugin's own - its Bridges are made over the broker's API (bridgeAdd), and
+  // a Channel of the file naming "opcua" is refused, saying so
+  //
+  int r = BRIDGE_OK;
+
+  if (serverP != NULL)
+  {
+    char why[512];
+
+    fileConn = opcuaTransportOpen("opcua", true, serverP, opcuaReceive, opcuaStatus, why, sizeof(why));
+
+    if (fileConn == NULL)
+    {
+      COR_E("opcua: %s", why);
+      r = BRIDGE_ERR;
+    }
+  }
+  else
+    COR_V("opcua: no \"server\" in the bridge configuration - only Bridges made over the API carry Channels");
 
   corAllocBufferReset(&ka, false);                    // nothing parsed here is kept
   free(text);                                         // after the tree: its strings point into it
@@ -271,10 +345,31 @@ static int opcuaInit(const char* configFile, const BridgeBroker* _brokerP)
 //
 // opcuaClose - must not return until no thread of the plugin can call sampleIn
 //
+// The broker is let go of FIRST: what the connections' threads would still tell it - a Call ended because its
+// connection is closing - is not for a broker shutting down. The broker has brought every Bridge made over its API
+// down already (bridgeDel); any left are closed here
+//
 static void opcuaClose(void)
 {
-  opcuaTransportClose();
-  brokerP = NULL;
+  __atomic_store_n(&brokerP, NULL, __ATOMIC_RELEASE);
+
+  opcuaTransportClose(fileConn);
+  fileConn = NULL;
+
+  pthread_rwlock_wrlock(&bridgeLock);
+  OpcuaBridge* listP = bridgeList;
+  bridgeList = NULL;
+  pthread_rwlock_unlock(&bridgeLock);
+
+  while (listP != NULL)
+  {
+    OpcuaBridge* nextP = listP->next;
+
+    opcuaTransportClose(listP->connP);
+    free(listP->alias);
+    free(listP);
+    listP = nextP;
+  }
 }
 
 
@@ -316,12 +411,15 @@ static bool channelInfoNone(const char* info, const char** whyP)
 // headers from before ABI 12, or loaded by a broker without it, the reason is in the log only and the
 // Channel shows the broker's own words.
 //
-static void channelRefused(const char* endpoint, const char* why)
+static void channelRefused(const char* bridgeName, const char* endpoint, const char* why)
 {
 #if BRIDGE_ABI_VERSION >= 12
-  if ((brokerP != NULL) && (brokerP->abiVersion >= 12) && (brokerP->channelStatusIn != NULL))
-    brokerP->channelStatusIn("opcua", endpoint, BridgeChannelDormant, why);
+  const BridgeBroker* bP = __atomic_load_n(&brokerP, __ATOMIC_ACQUIRE);
+
+  if ((bP != NULL) && (bP->abiVersion >= 12) && (bP->channelStatusIn != NULL))
+    bP->channelStatusIn(bridgeName, endpoint, BridgeChannelDormant, why);
 #else
+  (void) bridgeName;
   (void) endpoint;
   (void) why;
 #endif
@@ -331,78 +429,238 @@ static void channelRefused(const char* endpoint, const char* why)
 
 // -----------------------------------------------------------------------------
 //
-// opcuaChannelAddInfo - start carrying an endpoint, ABI 9
+// connChannelAdd - a Bridge starts carrying an endpoint
 //
-// Once per Channel, after init. For BridgeDirectionIn or Both the plugin subscribes and calls sampleIn
-// from then on; for Out, publish() must work. Topics only here: a service or an action is
-// BRIDGE_UNSUPPORTED, and the broker marks such a Channel dormant - as it does on BRIDGE_BAD_INPUT, with
-// the reason in GET /ngsi-ld/ex/v1/channels.
+// Once per Channel. For BridgeDirectionIn or Both the plugin subscribes and calls sampleIn from then on; for Out,
+// publish() must work. Topics only here: a service or an action is BRIDGE_UNSUPPORTED, and the broker marks such a
+// Channel dormant - as it does on BRIDGE_BAD_INPUT, with the reason in GET /ngsi-ld/ex/v1/channels.
 //
-static int opcuaChannelAddInfo(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
+static int connChannelAdd(OpcuaConn* cnP, const char* bridgeName, const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
 {
   const char* why = NULL;
 
   if (kind != BridgeChannelTopic)
+    why = "this bridge carries topics only (a Variable's value, an Object's model)";
+  else if (cnP == NULL)
+    why = "this Bridge has no server - set opcua.server.url in the bridge configuration";
+  else if (channelInfoNone(info, &why) == true)
   {
-    COR_E("opcua: '%s': this bridge carries topics only (a Variable's value, an Object's model)", endpoint);
-    channelRefused(endpoint, "this bridge carries topics only (a Variable's value, an Object's model)");
-    return BRIDGE_UNSUPPORTED;
+    int r = opcuaTransportEndpointAdd(cnP, endpoint, direction, &why);
+
+    if (r == BRIDGE_OK)
+      return BRIDGE_OK;
+
+    if (why == NULL)
+      why = "the transport would not carry it";
+
+    COR_E("opcua '%s': '%s': %s", bridgeName, endpoint, why);
+    channelRefused(bridgeName, endpoint, why);
+    return r;
   }
 
-  if (channelInfoNone(info, &why) == false)
-  {
-    COR_E("opcua: '%s': %s", endpoint, why);
-    channelRefused(endpoint, why);
-    return BRIDGE_BAD_INPUT;
-  }
-
-  int r = opcuaTransportEndpointAdd(endpoint, direction, &why);
-
-  if (r != BRIDGE_OK)
-  {
-    COR_E("opcua: '%s': %s", endpoint, (why != NULL) ? why : "the transport would not carry it");
-    channelRefused(endpoint, (why != NULL) ? why : "the transport would not carry it");
-  }
-
-  return r;
+  COR_E("opcua '%s': '%s': %s", bridgeName, endpoint, why);
+  channelRefused(bridgeName, endpoint, why);
+  return (kind != BridgeChannelTopic) ? BRIDGE_UNSUPPORTED : BRIDGE_BAD_INPUT;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// opcuaChannelAdd - a host from before ABI 9, which has no channelInfo
+// The plugin's own Bridge's slots - the file's
 //
-static int opcuaChannelAdd(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction)
+static int opcuaChannelAddInfo(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
 {
-  return opcuaChannelAddInfo(endpoint, kind, direction, NULL);
+  return connChannelAdd(fileConn, "opcua", endpoint, kind, direction, info);
 }
 
+static int opcuaChannelAdd(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction)   // a host before ABI 9
+{
+  return connChannelAdd(fileConn, "opcua", endpoint, kind, direction, NULL);
+}
 
-
-// -----------------------------------------------------------------------------
-//
-// opcuaChannelDel - stop carrying an endpoint
-//
 static int opcuaChannelDel(const char* endpoint)
 {
-  return opcuaTransportEndpointDel(endpoint);
+  return (fileConn != NULL) ? opcuaTransportEndpointDel(fileConn, endpoint) : BRIDGE_NOT_FOUND;
 }
 
-
-
-// -----------------------------------------------------------------------------
 //
-// opcuaPublish - an attribute a Channel carries was written: send the value out
-//
-// On a BROKER thread, inside the request that wrote the attribute - hand the value to the transport and
-// return. json is borrowed: copy what is needed after the call. A value that arrived through sampleIn
-// is never published back out: the broker sees to that.
+// opcuaPublish - on a BROKER thread, inside the request that wrote the attribute: hand the value to the transport
+// and return. json is borrowed. A value that arrived through sampleIn is never published back out: the broker sees
+// to that
 //
 static int opcuaPublish(const char* endpoint, const char* json)
 {
-  return opcuaTransportSend(endpoint, json);
+  return (fileConn != NULL) ? opcuaTransportSend(fileConn, endpoint, json) : BRIDGE_NOT_FOUND;
 }
+
+#if BRIDGE_ABI_VERSION >= 14
+static int opcuaInventory(const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen)
+{
+  if (fileConn == NULL)
+  {
+    snprintf(errBuf, errBufLen, "this Bridge has no server");
+    return BRIDGE_ERR;
+  }
+
+  return opcuaTransportInventory(fileConn, from, depth, timeoutMs, jsonP, errBuf, errBufLen);
+}
+#endif
+
+
+
+#if BRIDGE_ABI_VERSION >= 17
+// -----------------------------------------------------------------------------
+//
+// optionsConn - a Bridge's bridgeOptions (bridgeAdd, bridgeUpdate) is the file's "opcua" member without its
+// "ngsild": { "server": { "url", "security", "user", ... } }. The connection made from it; NULL with why
+//
+static OpcuaConn* optionsConn(const char* alias, const char* configJson, char* errBuf, int errBufLen)
+{
+  char* text = strdup(configJson);
+
+  if (text == NULL)
+  {
+    snprintf(errBuf, errBufLen, "out of memory");
+    return NULL;
+  }
+
+  CorAlloc   ka;
+  CorJson    cj;
+  char       buf[16 * 1024];
+  OpcuaConn* cnP = NULL;
+
+  corAllocBufferInit(&ka, buf, sizeof(buf), 16 * 1024, NULL, "opcua bridgeOptions");
+  corJsonCreate(&cj, &ka);
+
+  CorNode* rootP   = corJsonParse(&cj, text);
+  CorNode* serverP = ((rootP != NULL) && (rootP->type == CorObject)) ? corTreeLookup(rootP, "server") : NULL;
+
+  if ((serverP == NULL) || (serverP->type != CorObject))
+    snprintf(errBuf, errBufLen, "bridgeOptions.server is missing - { \"server\": { \"url\": \"opc.tcp://<host>:<port>\" } }");
+  else
+    cnP = opcuaTransportOpen(alias, false, serverP, opcuaReceive, opcuaStatus, errBuf, errBufLen);
+
+  corAllocBufferReset(&ka, false);
+  free(text);
+  return cnP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// opcuaBridgeAdd - a Bridge made over the broker's API: its own connection, to the server of its bridgeOptions
+//
+static int opcuaBridgeAdd(const char* alias, const char* configJson, void** instancePP, char* errBuf, int errBufLen)
+{
+  OpcuaBridge* obP = (OpcuaBridge*) calloc(1, sizeof(OpcuaBridge));
+
+  if ((obP == NULL) || ((obP->alias = strdup(alias)) == NULL))
+  {
+    free(obP);
+    snprintf(errBuf, errBufLen, "out of memory");
+    return BRIDGE_ERR;
+  }
+
+  obP->connP = optionsConn(alias, configJson, errBuf, errBufLen);
+
+  if (obP->connP == NULL)
+  {
+    free(obP->alias);
+    free(obP);
+    return BRIDGE_BAD_INPUT;
+  }
+
+  pthread_rwlock_wrlock(&bridgeLock);
+  obP->next  = bridgeList;
+  bridgeList = obP;
+  pthread_rwlock_unlock(&bridgeLock);
+
+  *instancePP = obP;
+  return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// opcuaBridgeUpdate - a new connection from the new bridgeOptions, made first: options that cannot be used leave
+// the Bridge as it was. Then swapped in, and the old one closed - with its endpoints: the broker hands the Bridge's
+// Channels over again
+//
+static int opcuaBridgeUpdate(void* instanceP, const char* configJson, char* errBuf, int errBufLen)
+{
+  OpcuaBridge* obP   = (OpcuaBridge*) instanceP;
+  OpcuaConn*   connP = optionsConn(obP->alias, configJson, errBuf, errBufLen);
+
+  if (connP == NULL)
+    return BRIDGE_BAD_INPUT;
+
+  pthread_rwlock_wrlock(&bridgeLock);
+  OpcuaConn* oldP = obP->connP;
+  obP->connP = connP;
+  pthread_rwlock_unlock(&bridgeLock);
+
+  opcuaTransportClose(oldP);
+  return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// opcuaBridgeDel - the Bridge's connection closed and the Bridge gone
+//
+static void opcuaBridgeDel(void* instanceP)
+{
+  OpcuaBridge* obP = (OpcuaBridge*) instanceP;
+
+  pthread_rwlock_wrlock(&bridgeLock);
+  for (OpcuaBridge** prevPP = &bridgeList; *prevPP != NULL; prevPP = &(*prevPP)->next)
+  {
+    if (*prevPP == obP)
+    {
+      *prevPP = obP->next;
+      break;
+    }
+  }
+  pthread_rwlock_unlock(&bridgeLock);
+
+  opcuaTransportClose(obP->connP);
+  free(obP->alias);
+  free(obP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// A Bridge's slots - as the plugin's own Bridge's, on its connection
+//
+static int opcuaInstChannelAdd(void* instanceP, const char* endpoint, BridgeChannelType type, BridgeChannelKind kind, BridgeDirection direction, const char* info)
+{
+  OpcuaBridge* obP = (OpcuaBridge*) instanceP;
+
+  (void) type;
+  return connChannelAdd(obP->connP, obP->alias, endpoint, kind, direction, info);
+}
+
+static int opcuaInstChannelDel(void* instanceP, const char* endpoint)
+{
+  return opcuaTransportEndpointDel(((OpcuaBridge*) instanceP)->connP, endpoint);
+}
+
+static int opcuaInstPublish(void* instanceP, const char* endpoint, const char* json)
+{
+  return opcuaTransportSend(((OpcuaBridge*) instanceP)->connP, endpoint, json);
+}
+
+static int opcuaInstInventory(void* instanceP, const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen)
+{
+  return opcuaTransportInventory(((OpcuaBridge*) instanceP)->connP, from, depth, timeoutMs, jsonP, errBuf, errBufLen);
+}
+#endif
 
 
 
@@ -466,7 +724,23 @@ __attribute__((visibility("default"))) void bridgeRegister(BridgeDriver* driverP
 
 #if BRIDGE_ABI_VERSION >= 14
   if (driverP->abiVersion >= 14)
-    driverP->inventory = opcuaTransportInventory;     // for a mapping tool: the address space
+    driverP->inventory = opcuaInventory;              // for a mapping tool: the address space
+#endif
+
+#if BRIDGE_ABI_VERSION >= 17
+  //
+  // ABI 17 - more Bridges than the file's: one connection each, to the server of their bridgeOptions
+  //
+  if (driverP->abiVersion >= 17)
+  {
+    driverP->bridgeAdd      = opcuaBridgeAdd;
+    driverP->bridgeUpdate   = opcuaBridgeUpdate;
+    driverP->bridgeDel      = opcuaBridgeDel;
+    driverP->instChannelAdd = opcuaInstChannelAdd;
+    driverP->instChannelDel = opcuaInstChannelDel;
+    driverP->instPublish    = opcuaInstPublish;
+    driverP->instInventory  = opcuaInstInventory;
+  }
 #endif
 
   driverP->abiVersion  = BRIDGE_ABI_VERSION;

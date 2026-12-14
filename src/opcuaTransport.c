@@ -402,33 +402,41 @@ typedef struct Op
 
 // -----------------------------------------------------------------------------
 //
-// The transport's state
+// OpcuaConn - one Bridge's connection: its server, its client and thread, its endpoints. The plugin's own Bridge
+// (the configuration file's) is one; a Bridge made over the broker's API (bridge ABI 17) another
 //
-static char*             serverUrl            = NULL;
-static double            publishingIntervalMs = 500;
-static double            samplingIntervalMs   = 250;
-static OpcuaReceiveFunc  receiveFunc          = NULL;
-static OpcuaStatusFunc   statusFunc           = NULL;
-static OpcuaCallFunc     callFunc             = NULL;
+struct OpcuaConn
+{
+  char*              alias;                           // the Bridge's name: its upcalls carry it
+  char*              urlPrefix;                       // in its operations' opcua:// URLs: "" (the file's Bridge), "<alias>/"
+  char*              serverUrl;
+  double             publishingIntervalMs;
+  double             samplingIntervalMs;
+  OpcuaReceiveFunc   receiveFunc;
+  OpcuaStatusFunc    statusFunc;
 
-static pthread_t         clientThreadId;
-static bool              clientThreadRunning  = false;
-static volatile bool     stopping             = false;
+  pthread_t          clientThreadId;
+  bool               clientThreadRunning;
+  volatile bool      stopping;
 
-static pthread_mutex_t   mutex                = PTHREAD_MUTEX_INITIALIZER;   // endpoints and ops
-static Endpoint*         endpoints            = NULL;
-static ModelVar*         modelVars            = NULL;
-static Op*               opsHead              = NULL;
-static Op*               opsTail              = NULL;
+  pthread_mutex_t    mutex;                           // endpoints and ops
+  Endpoint*          endpoints;
+  ModelVar*          modelVars;
+  Op*                opsHead;
+  Op*                opsTail;
 
-// The client's thread only
-static UA_Client*        client               = NULL;
-static UA_UInt32         subscriptionId       = 0;
-static ItemContext*      items                = NULL;
-static bool              connected            = false;
-static char              unreachableReason[256];
+  // The client's thread only
+  UA_Client*         client;
+  UA_UInt32          subscriptionId;
+  ItemContext*       items;
+  bool               connected;
+  char               unreachableReason[256];
+  struct NameCache*  nameCache;
 
-static UA_Logger         logger;
+  UA_Logger          logger;                          // its context: this connection
+};
+
+static OpcuaCallFunc  callFunc = NULL;               // one for every Bridge: it is told which
 
 
 
@@ -438,7 +446,8 @@ static UA_Logger         logger;
 //
 static void uaLog(void* context, UA_LogLevel level, UA_LogCategory category, const char* msg, va_list args)
 {
-  (void) context;
+  OpcuaConn* cnP = (OpcuaConn*) context;
+
   (void) category;
 
   if (level < UA_LOGLEVEL_WARNING)
@@ -449,9 +458,9 @@ static void uaLog(void* context, UA_LogLevel level, UA_LogCategory category, con
   vsnprintf(line, sizeof(line), msg, args);
 
   if (level >= UA_LOGLEVEL_ERROR)
-    COR_E("opcua: open62541: %s", line);
+    COR_E("opcua '%s': open62541: %s", cnP->alias, line);
   else
-    COR_W("opcua: open62541: %s", line);
+    COR_W("opcua '%s': open62541: %s", cnP->alias, line);
 }
 
 
@@ -460,9 +469,9 @@ static void uaLog(void* context, UA_LogLevel level, UA_LogCategory category, con
 //
 // endpointFind - under mutex
 //
-static Endpoint* endpointFind(const char* name)
+static Endpoint* endpointFind(OpcuaConn* cnP, const char* name)
 {
-  for (Endpoint* eP = endpoints; eP != NULL; eP = eP->next)
+  for (Endpoint* eP = cnP->endpoints; eP != NULL; eP = eP->next)
   {
     if (strcmp(eP->name, name) == 0)
       return eP;
@@ -477,9 +486,9 @@ static Endpoint* endpointFind(const char* name)
 //
 // modelVarFind - under mutex
 //
-static ModelVar* modelVarFind(const char* nodeId)
+static ModelVar* modelVarFind(OpcuaConn* cnP, const char* nodeId)
 {
-  for (ModelVar* mvP = modelVars; mvP != NULL; mvP = mvP->next)
+  for (ModelVar* mvP = cnP->modelVars; mvP != NULL; mvP = mvP->next)
   {
     if (strcmp(mvP->nodeId, nodeId) == 0)
       return mvP;
@@ -494,9 +503,9 @@ static ModelVar* modelVarFind(const char* nodeId)
 //
 // modelVarsDrop - the Variables of a model (NULL: of every model) - under mutex
 //
-static void modelVarsDrop(const char* endpoint)
+static void modelVarsDrop(OpcuaConn* cnP, const char* endpoint)
 {
-  ModelVar** prevPP = &modelVars;
+  ModelVar** prevPP = &cnP->modelVars;
 
   while (*prevPP != NULL)
   {
@@ -524,22 +533,22 @@ static void modelVarsDrop(const char* endpoint)
 //
 // endpointNames - the endpoints' names, a NULL-terminated copy (malloc'd, each one too)
 //
-static char** endpointNames(void)
+static char** endpointNames(OpcuaConn* cnP)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
   int count = 0;
 
-  for (Endpoint* eP = endpoints; eP != NULL; eP = eP->next)
+  for (Endpoint* eP = cnP->endpoints; eP != NULL; eP = eP->next)
     count++;
 
   char** names = (char**) calloc(count + 1, sizeof(char*));
   int    n     = 0;
 
-  for (Endpoint* eP = endpoints; (eP != NULL) && (names != NULL); eP = eP->next)
+  for (Endpoint* eP = cnP->endpoints; (eP != NULL) && (names != NULL); eP = eP->next)
     names[n++] = strdup(eP->name);
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   return names;
 }
 
@@ -549,7 +558,7 @@ static char** endpointNames(void)
 //
 // opPush - queue a broker call for the client's thread; takes json and value over
 //
-static void opPush(OpType type, const char* endpoint, UA_Variant* valueP, char* json)
+static void opPush(OpcuaConn* cnP, OpType type, const char* endpoint, UA_Variant* valueP, char* json)
 {
   Op* opP = (Op*) calloc(1, sizeof(Op));
 
@@ -565,16 +574,16 @@ static void opPush(OpType type, const char* endpoint, UA_Variant* valueP, char* 
   else
     UA_Variant_init(&opP->value);
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  if (opsTail == NULL)
-    opsHead = opP;
+  if (cnP->opsTail == NULL)
+    cnP->opsHead = opP;
   else
-    opsTail->next = opP;
+    cnP->opsTail->next = opP;
 
-  opsTail = opP;
+  cnP->opsTail = opP;
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 }
 
 static void opFree(Op* opP)
@@ -594,17 +603,17 @@ static void opFree(Op* opP)
 //
 // itemsClear - the monitored items' contexts (the items themselves die with the subscription)
 //
-static void itemsClear(void)
+static void itemsClear(OpcuaConn* cnP)
 {
-  while (items != NULL)
+  while (cnP->items != NULL)
   {
-    ItemContext* nextP = items->next;
+    ItemContext* nextP = cnP->items->next;
 
-    free(items->endpoint);
-    free(items->nodeId);
-    free(items);
+    free(cnP->items->endpoint);
+    free(cnP->items->nodeId);
+    free(cnP->items);
 
-    items = nextP;
+    cnP->items = nextP;
   }
 }
 
@@ -616,14 +625,15 @@ static void itemsClear(void)
 //
 static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA_UInt32 monId, void* monContext, UA_DataValue* valueP)
 {
-  (void) clientP;
+  OpcuaConn* cnP = (OpcuaConn*) UA_Client_getContext(clientP);
+
   (void) subId;
   (void) subContext;
   (void) monId;
 
   ItemContext* icP = (ItemContext*) monContext;
 
-  if ((icP == NULL) || (valueP == NULL) || (valueP->hasValue == false) || (receiveFunc == NULL))
+  if ((icP == NULL) || (valueP == NULL) || (valueP->hasValue == false) || (cnP->receiveFunc == NULL))
     return;
 
   bool first = icP->first;
@@ -645,9 +655,9 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
 
     variantJson(&v, &valueP->value);
 
-    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
 
-    ModelVar* mvP  = modelVarFind(icP->nodeId);
+    ModelVar* mvP  = modelVarFind(cnP, icP->nodeId);
     bool      echo = (mvP != NULL) && (mvP->lastWritten != NULL) && (v.s != NULL) && (strcmp(mvP->lastWritten, v.s) == 0);
 
     if (echo == true)
@@ -656,7 +666,7 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
       mvP->lastWritten = NULL;
     }
 
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
     free(v.s);
 
     if (echo == true)
@@ -688,9 +698,9 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
     // The echo of the bridge's own Write: the server reports the value it was just given. Not a sample -
     // the broker wrote it
     //
-    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
 
-    Endpoint* eP   = endpointFind(icP->endpoint);
+    Endpoint* eP   = endpointFind(cnP, icP->endpoint);
     bool      echo = (eP != NULL) && (eP->lastWritten != NULL) && (b.s != NULL) && (strcmp(eP->lastWritten, b.s) == 0);
 
     if (echo == true)
@@ -699,7 +709,7 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
       eP->lastWritten = NULL;
     }
 
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
 
     if (echo == true)
     {
@@ -709,7 +719,7 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
   }
 
   if ((b.failed == false) && (b.s != NULL))
-    receiveFunc(icP->endpoint, b.s, (icP->model == true) ? 0 : timeNs);
+    cnP->receiveFunc(cnP->alias, icP->endpoint, b.s, (icP->model == true) ? 0 : timeNs);
 
   free(b.s);
 }
@@ -720,7 +730,7 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
 //
 // monitor - a monitored item on a Variable, for an endpoint
 //
-static bool monitor(const UA_NodeId* nodeIdP, const char* endpoint, const char* nodeId, bool model)
+static bool monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, const char* endpoint, const char* nodeId, bool model)
 {
   ItemContext* icP = (ItemContext*) calloc(1, sizeof(ItemContext));
 
@@ -731,19 +741,19 @@ static bool monitor(const UA_NodeId* nodeIdP, const char* endpoint, const char* 
   icP->nodeId   = strdup(nodeId);
   icP->model    = model;
   icP->first    = true;
-  icP->next     = items;
-  items         = icP;
+  icP->next     = cnP->items;
+  cnP->items         = icP;
 
   UA_MonitoredItemCreateRequest request = UA_MonitoredItemCreateRequest_default(*nodeIdP);
 
-  request.requestedParameters.samplingInterval = samplingIntervalMs;
+  request.requestedParameters.samplingInterval = cnP->samplingIntervalMs;
 
-  UA_MonitoredItemCreateResult result = UA_Client_MonitoredItems_createDataChange(client, subscriptionId, UA_TIMESTAMPSTORETURN_BOTH,
+  UA_MonitoredItemCreateResult result = UA_Client_MonitoredItems_createDataChange(cnP->client, cnP->subscriptionId, UA_TIMESTAMPSTORETURN_BOTH,
                                                                                     request, icP, dataChange, NULL);
   bool ok = (result.statusCode == UA_STATUSCODE_GOOD);
 
   if (ok == false)
-    COR_W("opcua: no monitored item on '%s' (%s)", nodeId, UA_StatusCode_name(result.statusCode));
+    COR_W("opcua '%s': no monitored item on '%s' (%s)", cnP->alias, nodeId, UA_StatusCode_name(result.statusCode));
 
   UA_MonitoredItemCreateResult_clear(&result);
   return ok;
@@ -755,7 +765,7 @@ static bool monitor(const UA_NodeId* nodeIdP, const char* endpoint, const char* 
 //
 // browseAll - every reference of a node, forward; the caller clears
 //
-static bool browseAll(const UA_NodeId* nodeIdP, UA_BrowseResult* resultP)
+static bool browseAll(OpcuaConn* cnP, const UA_NodeId* nodeIdP, UA_BrowseResult* resultP)
 {
   UA_BrowseRequest request;
   UA_BrowseRequest_init(&request);
@@ -773,7 +783,7 @@ static bool browseAll(const UA_NodeId* nodeIdP, UA_BrowseResult* resultP)
   request.nodesToBrowse     = &bd;
   request.nodesToBrowseSize = 1;
 
-  UA_BrowseResponse response = UA_Client_Service_browse(client, request);
+  UA_BrowseResponse response = UA_Client_Service_browse(cnP->client, request);
 
   UA_BrowseResult_init(resultP);
 
@@ -797,7 +807,7 @@ static bool browseAll(const UA_NodeId* nodeIdP, UA_BrowseResult* resultP)
     next.continuationPoints     = &resultP->continuationPoint;
     next.continuationPointsSize = 1;
 
-    UA_BrowseNextResponse nextResponse = UA_Client_Service_browseNext(client, next);
+    UA_BrowseNextResponse nextResponse = UA_Client_Service_browseNext(cnP->client, next);
 
     UA_ByteString_clear(&resultP->continuationPoint);
 
@@ -843,11 +853,10 @@ typedef struct NameCache
   struct NameCache*  next;
 } NameCache;
 
-static NameCache* nameCache = NULL;
 
-static const char* browseName(const UA_NodeId* idP)
+static const char* browseName(OpcuaConn* cnP, const UA_NodeId* idP)
 {
-  for (NameCache* cP = nameCache; cP != NULL; cP = cP->next)
+  for (NameCache* cP = cnP->nameCache; cP != NULL; cP = cP->next)
   {
     if (UA_NodeId_equal(&cP->id, idP) == true)
       return cP->name;
@@ -856,7 +865,7 @@ static const char* browseName(const UA_NodeId* idP)
   UA_QualifiedName qn;
   UA_QualifiedName_init(&qn);
 
-  if (UA_Client_readBrowseNameAttribute(client, *idP, &qn) != UA_STATUSCODE_GOOD)
+  if (UA_Client_readBrowseNameAttribute(cnP->client, *idP, &qn) != UA_STATUSCODE_GOOD)
     return NULL;
 
   NameCache* cP = (NameCache*) calloc(1, sizeof(NameCache));
@@ -876,24 +885,24 @@ static const char* browseName(const UA_NodeId* idP)
   }
 
   UA_NodeId_copy(idP, &cP->id);
-  cP->next  = nameCache;
-  nameCache = cP;
+  cP->next  = cnP->nameCache;
+  cnP->nameCache = cP;
 
   UA_QualifiedName_clear(&qn);
   return cP->name;
 }
 
-static void nameCacheClear(void)
+static void nameCacheClear(OpcuaConn* cnP)
 {
-  while (nameCache != NULL)
+  while (cnP->nameCache != NULL)
   {
-    NameCache* nextP = nameCache->next;
+    NameCache* nextP = cnP->nameCache->next;
 
-    UA_NodeId_clear(&nameCache->id);
-    free(nameCache->name);
-    free(nameCache);
+    UA_NodeId_clear(&cnP->nameCache->id);
+    free(cnP->nameCache->name);
+    free(cnP->nameCache);
 
-    nameCache = nextP;
+    cnP->nameCache = nextP;
   }
 }
 
@@ -906,7 +915,7 @@ static void nameCacheClear(void)
 // OPC UA encodes the common code in EUInformation.unitId: up to three characters, one per byte (Part 8,
 // 5.6.3).
 //
-static bool unitCode(const UA_BrowseResult* refsP, char* code)
+static bool unitCode(OpcuaConn* cnP, const UA_BrowseResult* refsP, char* code)
 {
   for (size_t ix = 0; ix < refsP->referencesSize; ix++)
   {
@@ -920,7 +929,7 @@ static bool unitCode(const UA_BrowseResult* refsP, char* code)
     UA_Variant v;
     UA_Variant_init(&v);
 
-    if ((UA_Client_readValueAttribute(client, rP->nodeId.nodeId, &v) != UA_STATUSCODE_GOOD) ||
+    if ((UA_Client_readValueAttribute(cnP->client, rP->nodeId.nodeId, &v) != UA_STATUSCODE_GOOD) ||
         (UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_EUINFORMATION]) == false))
     {
       UA_Variant_clear(&v);
@@ -1185,7 +1194,7 @@ static void bufUrlNodeId(Buf* bP, const char* text)
 
 
 
-static bool methodArguments(const UA_NodeId* methodIdP, const char* which, UA_Variant* vP);   // below, with callRun
+static bool methodArguments(OpcuaConn* cnP, const UA_NodeId* methodIdP, const char* which, UA_Variant* vP);   // below, with callRun
 
 
 
@@ -1195,14 +1204,14 @@ static bool methodArguments(const UA_NodeId* methodIdP, const char* which, UA_Va
 // the object the one it is in. No endpoint when the method is in no object (an inventory from the method), or
 // an input argument has a DataType the bridge does not convert - a service that cannot run
 //
-static void walkMethod(Walk* wP, const UA_NodeId* idP, const char* idText, const UA_NodeId* objectIdP)
+static void walkMethod(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const char* idText, const UA_NodeId* objectIdP)
 {
   Buf*       bP = &wP->b;
   UA_Variant inArgs;
   UA_Variant outArgs;
 
-  methodArguments(idP, "InputArguments",  &inArgs);   // not there: a method without input (an empty variant)
-  methodArguments(idP, "OutputArguments", &outArgs);
+  methodArguments(cnP, idP, "InputArguments",  &inArgs);   // not there: a method without input (an empty variant)
+  methodArguments(cnP, idP, "OutputArguments", &outArgs);
 
   bool  callable   = bufArguments(bP, "input", &inArgs);
   char* objectText = (objectIdP != NULL) ? nodeIdText(objectIdP) : NULL;
@@ -1212,6 +1221,7 @@ static void walkMethod(Walk* wP, const UA_NodeId* idP, const char* idText, const
   if ((callable == true) && (objectText != NULL) && (idText != NULL))
   {
     bufStr(bP, ",\"endpoint\":\"opcua://");
+    bufStr(bP, cnP->urlPrefix);                       // a Bridge other than the plugin's own: its name
     bufUrlNodeId(bP, objectText);
     bufStr(bP, "/");
     bufUrlNodeId(bP, idText);
@@ -1232,7 +1242,7 @@ static void walkMethod(Walk* wP, const UA_NodeId* idP, const char* idText, const
 // walkNode - one node, and what it contains, as the neutral node tree (coraine's AssetChannel.h); parentIdP the
 // node it is in (NULL: the walk starts at it)
 //
-static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP, UA_NodeClass nodeClass, const UA_QualifiedName* nameP, const UA_ExpandedNodeId* typeDefP, int depth)
+static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP, UA_NodeClass nodeClass, const UA_QualifiedName* nameP, const UA_ExpandedNodeId* typeDefP, int depth)
 {
   Buf* bP = &wP->b;
 
@@ -1268,7 +1278,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
   if ((typeDefP != NULL) && (UA_NodeId_isNull(&typeDefP->nodeId) == false) && (nodeClass != UA_NODECLASS_METHOD))
   {
     char*       typeText = nodeIdText(&typeDefP->nodeId);
-    const char* typeName = browseName(&typeDefP->nodeId);
+    const char* typeName = browseName(cnP, &typeDefP->nodeId);
 
     if (typeName != NULL)
     {
@@ -1285,7 +1295,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
   }
 
   UA_BrowseResult refs;
-  bool            browsed = (nodeClass != UA_NODECLASS_METHOD) && (browseAll(idP, &refs) == true);
+  bool            browsed = (nodeClass != UA_NODECLASS_METHOD) && (browseAll(cnP, idP, &refs) == true);
 
   //
   // Its meaning: HasDictionaryEntry -> semanticIds
@@ -1353,7 +1363,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
     request.nodesToReadSize    = ((wP->inventory == true) || (wP->writeBack == true)) ? 3 : 1;
     request.timestampsToReturn = UA_TIMESTAMPSTORETURN_SOURCE;
 
-    UA_ReadResponse    response = UA_Client_Service_read(client, request);
+    UA_ReadResponse    response = UA_Client_Service_read(cnP->client, request);
     const UA_DataType* typeP    = NULL;
     bool               writable = false;
 
@@ -1370,7 +1380,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
     {
       if ((response.results[1].hasValue == true) && (UA_Variant_hasScalarType(&response.results[1].value, &UA_TYPES[UA_TYPES_NODEID]) == true))
       {
-        const char* typeName = browseName((const UA_NodeId*) response.results[1].value.data);
+        const char* typeName = browseName(cnP, (const UA_NodeId*) response.results[1].value.data);
 
         if (typeName != NULL)
         {
@@ -1409,7 +1419,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
 
     char code[4];
 
-    if ((browsed == true) && (unitCode(&refs, code) == true))
+    if ((browsed == true) && (unitCode(cnP, &refs, code) == true))
     {
       bufStr(bP, ",\"unit\":");
       bufJsonString(bP, code, strlen(code));
@@ -1418,7 +1428,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
     walkVariable(wP, idP, typeP, writable);
   }
   else if (nodeClass == UA_NODECLASS_METHOD)
-    walkMethod(wP, idP, idText, parentIdP);
+    walkMethod(cnP, wP, idP, idText, parentIdP);
   else if (browsed == true)
   {
     //
@@ -1454,7 +1464,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
           continue;
 
         bufStr(bP, firstChild ? ",\"children\":[" : ",");
-        walkNode(wP, &rP->nodeId.nodeId, idP, rP->nodeClass, &rP->browseName, &rP->typeDefinition, depth + 1);
+        walkNode(cnP, wP, &rP->nodeId.nodeId, idP, rP->nodeClass, &rP->browseName, &rP->typeDefinition, depth + 1);
         firstChild = false;
       }
     }
@@ -1469,7 +1479,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
       if ((rP->isForward == false) || (isChildReference(&rP->referenceTypeId) == true) || (isTypeReference(&rP->referenceTypeId) == true))
         continue;
 
-      const char* refName = browseName(&rP->referenceTypeId);
+      const char* refName = browseName(cnP, &rP->referenceTypeId);
       char*       target  = nodeIdText(&rP->nodeId.nodeId);
 
       if ((refName != NULL) && (target != NULL))
@@ -1503,7 +1513,7 @@ static void walkNode(Walk* wP, const UA_NodeId* idP, const UA_NodeId* parentIdP,
 //
 // modelSetup - an Object endpoint: its model browsed and handed over, its Variables monitored
 //
-static bool modelSetup(Endpoint* eP)
+static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
 {
   UA_QualifiedName  name;
   UA_NodeId         typeDef = UA_NODEID_NULL;
@@ -1512,7 +1522,7 @@ static bool modelSetup(Endpoint* eP)
   UA_QualifiedName_init(&name);
   UA_ExpandedNodeId_init(&typeDefX);
 
-  if (UA_Client_readBrowseNameAttribute(client, eP->nodeId, &name) != UA_STATUSCODE_GOOD)
+  if (UA_Client_readBrowseNameAttribute(cnP->client, eP->nodeId, &name) != UA_STATUSCODE_GOOD)
     return false;
 
   //
@@ -1520,7 +1530,7 @@ static bool modelSetup(Endpoint* eP)
   //
   UA_BrowseResult refs;
 
-  if (browseAll(&eP->nodeId, &refs) == true)
+  if (browseAll(cnP, &eP->nodeId, &refs) == true)
   {
     for (size_t ix = 0; ix < refs.referencesSize; ix++)
     {
@@ -1547,14 +1557,14 @@ static bool modelSetup(Endpoint* eP)
 
   walkVisited(&w, &eP->nodeId);
   bufStr(&w.b, "{\"model\":");
-  walkNode(&w, &eP->nodeId, NULL, UA_NODECLASS_OBJECT, &name, &typeDefX, 0);
+  walkNode(cnP, &w, &eP->nodeId, NULL, UA_NODECLASS_OBJECT, &name, &typeDefX, 0);
   bufStr(&w.b, "}");
 
   UA_QualifiedName_clear(&name);
   UA_NodeId_clear(&typeDef);
 
   if (w.nodes >= WALK_NODES_MAX)
-    COR_W("opcua: the model under '%s' is larger than %d nodes - cut there", eP->name, WALK_NODES_MAX);
+    COR_W("opcua '%s': the model under '%s' is larger than %d nodes - cut there", cnP->alias, eP->name, WALK_NODES_MAX);
 
   if ((w.b.failed == true) || (w.b.s == NULL))
   {
@@ -1562,7 +1572,7 @@ static bool modelSetup(Endpoint* eP)
     return false;
   }
 
-  COR_V("opcua: the model under '%s': %d nodes, %d variables", eP->name, w.nodes, w.variables);
+  COR_V("opcua '%s': the model under '%s': %d nodes, %d variables", cnP->alias, eP->name, w.nodes, w.variables);
 
   //
   // Write-back: what a value published on each Variable is converted to - the model as it is now, in place
@@ -1571,8 +1581,8 @@ static bool modelSetup(Endpoint* eP)
   //
   if (w.writeBack == true)
   {
-    pthread_mutex_lock(&mutex);
-    modelVarsDrop(eP->name);
+    pthread_mutex_lock(&cnP->mutex);
+    modelVarsDrop(cnP, eP->name);
 
     for (int ix = 0; ix < w.variables; ix++)
     {
@@ -1587,7 +1597,7 @@ static bool modelSetup(Endpoint* eP)
       mvP->writable = w.writableV[ix];
       UA_NodeId_copy(&w.variableV[ix], &mvP->id);
 
-      if ((mvP->nodeId == NULL) || (mvP->endpoint == NULL) || (modelVarFind(mvP->nodeId) != NULL))
+      if ((mvP->nodeId == NULL) || (mvP->endpoint == NULL) || (modelVarFind(cnP, mvP->nodeId) != NULL))
       {
         free(mvP->nodeId);                            // a Variable of two models: the first one's
         free(mvP->endpoint);
@@ -1596,14 +1606,14 @@ static bool modelSetup(Endpoint* eP)
         continue;
       }
 
-      mvP->next = modelVars;
-      modelVars = mvP;
+      mvP->next = cnP->modelVars;
+      cnP->modelVars = mvP;
     }
 
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
   }
 
-  receiveFunc(eP->name, w.b.s, 0);
+  cnP->receiveFunc(cnP->alias, eP->name, w.b.s, 0);
 
   for (int ix = 0; ix < w.variables; ix++)
   {
@@ -1611,7 +1621,7 @@ static bool modelSetup(Endpoint* eP)
 
     if (idText != NULL)
     {
-      monitor(&w.variableV[ix], eP->name, idText, true);
+      monitor(cnP, &w.variableV[ix], eP->name, idText, true);
       free(idText);
     }
   }
@@ -1626,20 +1636,20 @@ static bool modelSetup(Endpoint* eP)
 //
 // endpointSetup - what the endpoint is, and carrying it: a Variable monitored, an Object's model handed over
 //
-static void endpointSetup(Endpoint* eP)
+static void endpointSetup(OpcuaConn* cnP, Endpoint* eP)
 {
   UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
-  UA_StatusCode sc       = UA_Client_readNodeClassAttribute(client, eP->nodeId, &nodeClass);
+  UA_StatusCode sc       = UA_Client_readNodeClassAttribute(cnP->client, eP->nodeId, &nodeClass);
   char          reason[256];
 
   if (sc != UA_STATUSCODE_GOOD)
   {
     snprintf(reason, sizeof(reason), "the OPC UA server has no node '%s' (%s)", eP->name, UA_StatusCode_name(sc));
-    COR_W("opcua: %s", reason);
+    COR_W("opcua '%s': %s", cnP->alias, reason);
     eP->refused = true;
 
-    if (statusFunc != NULL)
-      statusFunc(eP->name, false, reason);
+    if (cnP->statusFunc != NULL)
+      cnP->statusFunc(cnP->alias, eP->name, false, reason);
     return;
   }
 
@@ -1647,48 +1657,48 @@ static void endpointSetup(Endpoint* eP)
   {
     UA_NodeId dataTypeId = UA_NODEID_NULL;
 
-    if (UA_Client_readDataTypeAttribute(client, eP->nodeId, &dataTypeId) == UA_STATUSCODE_GOOD)
+    if (UA_Client_readDataTypeAttribute(cnP->client, eP->nodeId, &dataTypeId) == UA_STATUSCODE_GOOD)
     {
-      pthread_mutex_lock(&mutex);
+      pthread_mutex_lock(&cnP->mutex);
       eP->dataType = UA_findDataType(&dataTypeId);
       eP->kind     = EndpointVariable;
-      pthread_mutex_unlock(&mutex);
+      pthread_mutex_unlock(&cnP->mutex);
     }
 
     UA_NodeId_clear(&dataTypeId);
 
-    if (monitor(&eP->nodeId, eP->name, eP->name, false) == false)
+    if (monitor(cnP, &eP->nodeId, eP->name, eP->name, false) == false)
       return;
   }
   else if (nodeClass == UA_NODECLASS_OBJECT)
   {
-    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
     eP->kind = EndpointModel;
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
 
-    if (modelSetup(eP) == false)
+    if (modelSetup(cnP, eP) == false)
     {
-      COR_W("opcua: the model under '%s' could not be read", eP->name);
+      COR_W("opcua '%s': the model under '%s' could not be read", cnP->alias, eP->name);
       return;
     }
   }
   else
   {
     snprintf(reason, sizeof(reason), "'%s' is neither a Variable (a value) nor an Object (a model)", eP->name);
-    COR_W("opcua: %s", reason);
+    COR_W("opcua '%s': %s", cnP->alias, reason);
     eP->refused = true;
 
-    if (statusFunc != NULL)
-      statusFunc(eP->name, false, reason);
+    if (cnP->statusFunc != NULL)
+      cnP->statusFunc(cnP->alias, eP->name, false, reason);
     return;
   }
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
   eP->ready = true;
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
-  if (statusFunc != NULL)
-    statusFunc(eP->name, true, NULL);
+  if (cnP->statusFunc != NULL)
+    cnP->statusFunc(cnP->alias, eP->name, true, NULL);
 }
 
 
@@ -1698,16 +1708,16 @@ static void endpointSetup(Endpoint* eP)
 // notConnected - why an inventory cannot be answered: the reason the server cannot be reached, when a connect
 // failed; else that there is no connection. On a broker thread or the client's, with the mutex not held
 //
-static void notConnected(char* buf, int bufLen)
+static void notConnected(OpcuaConn* cnP, char* buf, int bufLen)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  if (unreachableReason[0] != 0)
-    snprintf(buf, bufLen, "%s", unreachableReason);
+  if (cnP->unreachableReason[0] != 0)
+    snprintf(buf, bufLen, "%s", cnP->unreachableReason);
   else
-    snprintf(buf, bufLen, "not connected to the OPC UA server %s", serverUrl);
+    snprintf(buf, bufLen, "not connected to the OPC UA server %s", cnP->serverUrl);
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 }
 
 
@@ -1716,7 +1726,7 @@ static void notConnected(char* buf, int bufLen)
 //
 // inventoryRun - an inventory asked for, on the client's thread: the tree from 'from', 'depth' levels down
 //
-static void inventoryRun(InventoryReq* reqP)
+static void inventoryRun(OpcuaConn* cnP, InventoryReq* reqP)
 {
   UA_NodeId from = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
 
@@ -1736,10 +1746,10 @@ static void inventoryRun(InventoryReq* reqP)
   UA_QualifiedName_init(&name);
   UA_ExpandedNodeId_init(&typeDef);
 
-  UA_StatusCode sc = UA_Client_readNodeClassAttribute(client, from, &nodeClass);
+  UA_StatusCode sc = UA_Client_readNodeClassAttribute(cnP->client, from, &nodeClass);
 
   if (sc == UA_STATUSCODE_GOOD)
-    sc = UA_Client_readBrowseNameAttribute(client, from, &name);
+    sc = UA_Client_readBrowseNameAttribute(cnP->client, from, &name);
 
   //
   // Not found only when the server says the node is not there - any other failure (the connection lost
@@ -1766,7 +1776,7 @@ static void inventoryRun(InventoryReq* reqP)
   //
   UA_BrowseResult refs;
 
-  if (browseAll(&from, &refs) == true)
+  if (browseAll(cnP, &from, &refs) == true)
   {
     for (size_t ix = 0; ix < refs.referencesSize; ix++)
     {
@@ -1790,7 +1800,7 @@ static void inventoryRun(InventoryReq* reqP)
   w.maxDepth  = reqP->depth;
 
   walkVisited(&w, &from);
-  walkNode(&w, &from, NULL, nodeClass, &name, &typeDef, 0);
+  walkNode(cnP, &w, &from, NULL, nodeClass, &name, &typeDef, 0);
 
   if ((w.b.failed == false) && (w.b.s != NULL))
   {
@@ -1813,16 +1823,16 @@ static void inventoryRun(InventoryReq* reqP)
 //
 // inventoryDone - the request answered: the asker is woken - or, gone, the request freed
 //
-static void inventoryDone(InventoryReq* reqP)
+static void inventoryDone(OpcuaConn* cnP, InventoryReq* reqP)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
   bool abandoned = reqP->abandoned;
 
   reqP->done = true;
   pthread_cond_signal(&reqP->cond);
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   if (abandoned == true)
   {
@@ -1835,7 +1845,7 @@ static void inventoryDone(InventoryReq* reqP)
 
 
 
-static void callFailed(Op* opP, const char* fmt, ...);   // below, with callRun
+static void callFailed(OpcuaConn* cnP, Op* opP, const char* fmt, ...);   // below, with callRun
 
 
 
@@ -1845,13 +1855,13 @@ static void callFailed(Op* opP, const char* fmt, ...);   // below, with callRun
 // connection: one asked for just before the connection was found lost would else wait out its timeout. The
 // other queued calls stay queued, for the connection that comes back
 //
-static void inventoriesRefuse(void)
+static void inventoriesRefuse(OpcuaConn* cnP)
 {
   Op* refusedP = NULL;
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  Op** opPP = &opsHead;
+  Op** opPP = &cnP->opsHead;
   Op*  prevP = NULL;
 
   while (*opPP != NULL)
@@ -1863,8 +1873,8 @@ static void inventoriesRefuse(void)
       *opPP      = opP->next;
       opP->next  = refusedP;
       refusedP   = opP;
-      if (opsTail == opP)
-        opsTail = prevP;
+      if (cnP->opsTail == opP)
+        cnP->opsTail = prevP;
       continue;
     }
 
@@ -1872,18 +1882,18 @@ static void inventoriesRefuse(void)
     opPP  = &opP->next;
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   while (refusedP != NULL)
   {
     Op* nextP = refusedP->next;
 
     if (refusedP->type == OpCall)
-      callFailed(refusedP, "the OPC UA server cannot be reached");   // not run later: whoever asked has been told
+      callFailed(cnP, refusedP, "the OPC UA server cannot be reached");   // not run later: whoever asked has been told
     else
     {
-      notConnected(refusedP->invP->err, sizeof(refusedP->invP->err));
-      inventoryDone(refusedP->invP);
+      notConnected(cnP, refusedP->invP->err, sizeof(refusedP->invP->err));
+      inventoryDone(cnP, refusedP->invP);
       opFree(refusedP);
     }
 
@@ -1893,7 +1903,7 @@ static void inventoriesRefuse(void)
 
 
 
-static void callRun(Op* opP);                         // below, with what converts a call's arguments
+static void callRun(OpcuaConn* cnP, Op* opP);                       // below, with what converts a call's arguments
 
 
 
@@ -1901,11 +1911,11 @@ static void callRun(Op* opP);                         // below, with what conver
 //
 // modelVarWrite - a write-back to a Variable of a model, on the client's thread
 //
-static void modelVarWrite(Op* opP)
+static void modelVarWrite(OpcuaConn* cnP, Op* opP)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  ModelVar* mvP = modelVarFind(opP->endpoint);
+  ModelVar* mvP = modelVarFind(cnP, opP->endpoint);
   UA_NodeId id;
 
   UA_NodeId_init(&id);
@@ -1913,18 +1923,18 @@ static void modelVarWrite(Op* opP)
   if (mvP != NULL)
     UA_NodeId_copy(&mvP->id, &id);
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   if (mvP == NULL)
     return;                                           // the model was browsed again in between, without it
 
-  UA_StatusCode sc = UA_Client_writeValueAttribute(client, id, &opP->value);
+  UA_StatusCode sc = UA_Client_writeValueAttribute(cnP->client, id, &opP->value);
 
   UA_NodeId_clear(&id);
 
   if (sc != UA_STATUSCODE_GOOD)
   {
-    COR_W("opcua: writing '%s' failed (%s)", opP->endpoint, UA_StatusCode_name(sc));
+    COR_W("opcua '%s': writing '%s' failed (%s)", cnP->alias, opP->endpoint, UA_StatusCode_name(sc));
     return;
   }
 
@@ -1932,9 +1942,9 @@ static void modelVarWrite(Op* opP)
 
   variantJson(&b, &opP->value);
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  mvP = modelVarFind(opP->endpoint);
+  mvP = modelVarFind(cnP, opP->endpoint);
 
   if ((mvP != NULL) && (b.failed == false))
   {
@@ -1943,7 +1953,7 @@ static void modelVarWrite(Op* opP)
     b.s              = NULL;
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   free(b.s);
 }
 
@@ -1953,13 +1963,13 @@ static void modelVarWrite(Op* opP)
 //
 // opsRun - the queued broker calls, on the client's thread
 //
-static void opsRun(void)
+static void opsRun(OpcuaConn* cnP)
 {
-  pthread_mutex_lock(&mutex);
-  Op* opP = opsHead;
-  opsHead = NULL;
-  opsTail = NULL;
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
+  Op* opP = cnP->opsHead;
+  cnP->opsHead = NULL;
+  cnP->opsTail = NULL;
+  pthread_mutex_unlock(&cnP->mutex);
 
   while (opP != NULL)
   {
@@ -1967,38 +1977,38 @@ static void opsRun(void)
 
     if (opP->type == OpCall)
     {
-      callRun(opP);                                   // takes the op over: it is freed when the Call is answered
+      callRun(cnP, opP);                                   // takes the op over: it is freed when the Call is answered
       opP = nextP;
       continue;
     }
 
     if (opP->type == OpInventory)
     {
-      if (connected == true)
-        inventoryRun(opP->invP);
+      if (cnP->connected == true)
+        inventoryRun(cnP, opP->invP);
       else
-        notConnected(opP->invP->err, sizeof(opP->invP->err));
+        notConnected(cnP, opP->invP->err, sizeof(opP->invP->err));
 
-      inventoryDone(opP->invP);
+      inventoryDone(cnP, opP->invP);
       opFree(opP);
       opP = nextP;
       continue;
     }
 
-    pthread_mutex_lock(&mutex);
-    Endpoint* eP = endpointFind(opP->endpoint);
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
+    Endpoint* eP = endpointFind(cnP, opP->endpoint);
+    pthread_mutex_unlock(&cnP->mutex);
 
-    if ((opP->type == OpAdd) && (eP != NULL) && (connected == true) && (eP->ready == false) && (eP->refused == false))
-      endpointSetup(eP);
-    else if ((opP->type == OpWrite) && (eP == NULL) && (connected == true))
-      modelVarWrite(opP);
-    else if ((opP->type == OpWrite) && (eP != NULL) && (connected == true))
+    if ((opP->type == OpAdd) && (eP != NULL) && (cnP->connected == true) && (eP->ready == false) && (eP->refused == false))
+      endpointSetup(cnP, eP);
+    else if ((opP->type == OpWrite) && (eP == NULL) && (cnP->connected == true))
+      modelVarWrite(cnP, opP);
+    else if ((opP->type == OpWrite) && (eP != NULL) && (cnP->connected == true))
     {
-      UA_StatusCode sc = UA_Client_writeValueAttribute(client, eP->nodeId, &opP->value);
+      UA_StatusCode sc = UA_Client_writeValueAttribute(cnP->client, eP->nodeId, &opP->value);
 
       if (sc != UA_STATUSCODE_GOOD)
-        COR_W("opcua: writing '%s' failed (%s)", eP->name, UA_StatusCode_name(sc));
+        COR_W("opcua '%s': writing '%s' failed (%s)", cnP->alias, eP->name, UA_StatusCode_name(sc));
       else
       {
         //
@@ -2009,10 +2019,10 @@ static void opsRun(void)
 
         variantJson(&b, &opP->value);
 
-        pthread_mutex_lock(&mutex);
+        pthread_mutex_lock(&cnP->mutex);
         free(eP->lastWritten);
         eP->lastWritten = (b.failed == false) ? b.s : NULL;
-        pthread_mutex_unlock(&mutex);
+        pthread_mutex_unlock(&cnP->mutex);
 
         if (b.failed == true)
           free(b.s);
@@ -2030,9 +2040,9 @@ static void opsRun(void)
 //
 // connect - connect, subscribe, and set every endpoint up again; false: the server cannot be reached
 //
-static bool connect(void)
+static bool connect(OpcuaConn* cnP)
 {
-  UA_StatusCode sc = UA_Client_connect(client, serverUrl);
+  UA_StatusCode sc = UA_Client_connect(cnP->client, cnP->serverUrl);
 
   if (sc != UA_STATUSCODE_GOOD)
   {
@@ -2049,27 +2059,27 @@ static bool connect(void)
                    (sc == UA_STATUSCODE_BADTCPENDPOINTURLINVALID) || (sc == UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
 
     if (network == true)
-      snprintf(reason, sizeof(reason), "the OPC UA server %s cannot be reached (%s)", serverUrl, UA_StatusCode_name(sc));
+      snprintf(reason, sizeof(reason), "the OPC UA server %s cannot be reached (%s)", cnP->serverUrl, UA_StatusCode_name(sc));
     else
-      snprintf(reason, sizeof(reason), "the OPC UA server %s refused the connection (%s)", serverUrl, UA_StatusCode_name(sc));
+      snprintf(reason, sizeof(reason), "the OPC UA server %s refused the connection (%s)", cnP->serverUrl, UA_StatusCode_name(sc));
 
-    if (strcmp(reason, unreachableReason) != 0)       // said once, not on every retry
+    if (strcmp(reason, cnP->unreachableReason) != 0)       // said once, not on every retry
     {
-      pthread_mutex_lock(&mutex);                     // read by a broker thread too (notConnected)
-      snprintf(unreachableReason, sizeof(unreachableReason), "%s", reason);
-      pthread_mutex_unlock(&mutex);
-      COR_W("opcua: %s", reason);
+      pthread_mutex_lock(&cnP->mutex);                     // read by a broker thread too (notConnected)
+      snprintf(cnP->unreachableReason, sizeof(cnP->unreachableReason), "%s", reason);
+      pthread_mutex_unlock(&cnP->mutex);
+      COR_W("opcua '%s': %s", cnP->alias, reason);
 
       //
       // Each endpoint dormant, with the reason - the broker is called with no lock of ours held: a broker
       // thread may be inside opcuaTransportSend, waiting for it
       //
-      char** names = endpointNames();
+      char** names = endpointNames(cnP);
 
       for (int ix = 0; (names != NULL) && (names[ix] != NULL); ix++)
       {
-        if (statusFunc != NULL)
-          statusFunc(names[ix], false, reason);
+        if (cnP->statusFunc != NULL)
+          cnP->statusFunc(cnP->alias, names[ix], false, reason);
         free(names[ix]);
       }
 
@@ -2079,48 +2089,48 @@ static bool connect(void)
     return false;
   }
 
-  pthread_mutex_lock(&mutex);
-  unreachableReason[0] = 0;
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
+  cnP->unreachableReason[0] = 0;
+  pthread_mutex_unlock(&cnP->mutex);
 
   UA_CreateSubscriptionRequest request = UA_CreateSubscriptionRequest_default();
 
-  request.requestedPublishingInterval = publishingIntervalMs;
+  request.requestedPublishingInterval = cnP->publishingIntervalMs;
 
-  UA_CreateSubscriptionResponse response = UA_Client_Subscriptions_create(client, request, NULL, NULL, NULL);
+  UA_CreateSubscriptionResponse response = UA_Client_Subscriptions_create(cnP->client, request, NULL, NULL, NULL);
 
   if (response.responseHeader.serviceResult != UA_STATUSCODE_GOOD)
   {
-    COR_W("opcua: no subscription on %s (%s)", serverUrl, UA_StatusCode_name(response.responseHeader.serviceResult));
-    UA_Client_disconnect(client);
+    COR_W("opcua '%s': no subscription on %s (%s)", cnP->alias, cnP->serverUrl, UA_StatusCode_name(response.responseHeader.serviceResult));
+    UA_Client_disconnect(cnP->client);
     return false;
   }
 
-  subscriptionId = response.subscriptionId;
-  connected      = true;
-  COR_V("opcua: connected to %s", serverUrl);
+  cnP->subscriptionId = response.subscriptionId;
+  cnP->connected      = true;
+  COR_V("opcua '%s': connected to %s", cnP->alias, cnP->serverUrl);
 
   //
   // Every endpoint, again: after a reconnect the server's subscription is new, and a model may have changed
   //
-  pthread_mutex_lock(&mutex);
-  for (Endpoint* eP = endpoints; eP != NULL; eP = eP->next)
+  pthread_mutex_lock(&cnP->mutex);
+  for (Endpoint* eP = cnP->endpoints; eP != NULL; eP = eP->next)
   {
     eP->ready   = false;
     eP->refused = false;
   }
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
-  char** names = endpointNames();
+  char** names = endpointNames(cnP);
 
   for (int ix = 0; (names != NULL) && (names[ix] != NULL); ix++)
   {
-    pthread_mutex_lock(&mutex);
-    Endpoint* eP = endpointFind(names[ix]);
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
+    Endpoint* eP = endpointFind(cnP, names[ix]);
+    pthread_mutex_unlock(&cnP->mutex);
 
     if (eP != NULL)
-      endpointSetup(eP);
+      endpointSetup(cnP, eP);
 
     free(names[ix]);
   }
@@ -2135,13 +2145,13 @@ static bool connect(void)
 //
 // disconnected - the connection is gone: everything set up on it is
 //
-static void disconnected(void)
+static void disconnected(OpcuaConn* cnP)
 {
-  connected      = false;
-  subscriptionId = 0;
-  itemsClear();
-  nameCacheClear();
-  UA_Client_disconnect(client);
+  cnP->connected      = false;
+  cnP->subscriptionId = 0;
+  itemsClear(cnP);
+  nameCacheClear(cnP);
+  UA_Client_disconnect(cnP->client);
 }
 
 
@@ -2152,42 +2162,42 @@ static void disconnected(void)
 //
 static void* clientThread(void* arg)
 {
-  (void) arg;
+  OpcuaConn* cnP = (OpcuaConn*) arg;
 
-  while (stopping == false)
+  while (cnP->stopping == false)
   {
-    if (connected == false)
+    if (cnP->connected == false)
     {
-      if (connect() == false)
+      if (connect(cnP) == false)
       {
-        for (int ix = 0; (ix < 20) && (stopping == false); ix++)   // 2 s between attempts, stopping in 100 ms
+        for (int ix = 0; (ix < 20) && (cnP->stopping == false); ix++)   // 2 s between attempts, stopping in 100 ms
         {
-          inventoriesRefuse();
+          inventoriesRefuse(cnP);
           usleep(100 * 1000);
         }
         continue;
       }
     }
 
-    opsRun();
+    opsRun(cnP);
 
-    UA_StatusCode sc = UA_Client_run_iterate(client, 50);
+    UA_StatusCode sc = UA_Client_run_iterate(cnP->client, 50);
 
     UA_SecureChannelState channelState;
     UA_SessionState       sessionState;
     UA_StatusCode         connectStatus;
 
-    UA_Client_getState(client, &channelState, &sessionState, &connectStatus);
+    UA_Client_getState(cnP->client, &channelState, &sessionState, &connectStatus);
 
     if ((sc != UA_STATUSCODE_GOOD) || (sessionState != UA_SESSIONSTATE_ACTIVATED))
     {
-      COR_W("opcua: the connection to %s is lost (%s) - reconnecting", serverUrl, UA_StatusCode_name((sc != UA_STATUSCODE_GOOD) ? sc : connectStatus));
-      disconnected();
+      COR_W("opcua '%s': the connection to %s is lost (%s) - reconnecting", cnP->alias, cnP->serverUrl, UA_StatusCode_name((sc != UA_STATUSCODE_GOOD) ? sc : connectStatus));
+      disconnected(cnP);
     }
   }
 
-  if (connected == true)
-    disconnected();
+  if (cnP->connected == true)
+    disconnected(cnP);
 
   return NULL;
 }
@@ -2218,63 +2228,140 @@ static double numberMember(CorNode* serverP, const char* name, double dflt)
 
 // -----------------------------------------------------------------------------
 //
+// connFree - a connection that has no thread (never started, or joined): everything of it freed
+//
+static void connFree(OpcuaConn* cnP)
+{
+  if (cnP->client != NULL)
+    UA_Client_delete(cnP->client);                    // the logger is the connection's, with no clear() to call
+
+  while (cnP->endpoints != NULL)
+  {
+    Endpoint* nextP = cnP->endpoints->next;
+
+    free(cnP->endpoints->name);
+    free(cnP->endpoints->lastWritten);
+    UA_NodeId_clear(&cnP->endpoints->nodeId);
+    free(cnP->endpoints);
+
+    cnP->endpoints = nextP;
+  }
+
+  //
+  // A Call not made yet ends here, failed - the broker's Service Execution would wait for it for ever. At the
+  // broker's shutdown nothing is told: the plugin has let go of the broker before (callFunc does nothing)
+  //
+  while (cnP->opsHead != NULL)
+  {
+    Op* nextP = cnP->opsHead->next;
+
+    if (cnP->opsHead->type == OpCall)
+      callFailed(cnP, cnP->opsHead, "the Bridge was changed or deleted before the method was called");
+    else
+      opFree(cnP->opsHead);
+
+    cnP->opsHead = nextP;
+  }
+
+  modelVarsDrop(cnP, NULL);
+  itemsClear(cnP);
+  nameCacheClear(cnP);
+  pthread_mutex_destroy(&cnP->mutex);
+
+  free(cnP->serverUrl);
+  free(cnP->urlPrefix);
+  free(cnP->alias);
+  free(cnP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // opcuaTransportOpen -
 //
-int opcuaTransportOpen(CorNode* serverP, OpcuaReceiveFunc receiveF, OpcuaStatusFunc statusF)
+OpcuaConn* opcuaTransportOpen(const char* alias, bool fileBridge, CorNode* serverP, OpcuaReceiveFunc receiveF, OpcuaStatusFunc statusF, char* errBuf, int errBufLen)
 {
-  CorNode* urlP = (serverP != NULL) ? corTreeLookup(serverP, "url") : NULL;
+  CorNode* urlP = ((serverP != NULL) && (serverP->type == CorObject)) ? corTreeLookup(serverP, "url") : NULL;
 
   if ((urlP == NULL) || (urlP->type != CorString) || (strncmp(urlP->value.s, "opc.tcp://", 10) != 0))
   {
-    COR_E("opcua: \"server\": { \"url\": \"opc.tcp://<host>:<port>\" } is missing in the bridge configuration");
-    return BRIDGE_ERR;
+    snprintf(errBuf, errBufLen, "\"server\": { \"url\": \"opc.tcp://<host>:<port>\" } is missing");
+    return NULL;
   }
 
-  serverUrl            = strdup(urlP->value.s);
-  publishingIntervalMs = numberMember(serverP, "publishingIntervalMs", 500);
-  samplingIntervalMs   = numberMember(serverP, "samplingIntervalMs",   250);
-  receiveFunc          = receiveF;
-  statusFunc           = statusF;
-  stopping             = false;
-  unreachableReason[0] = 0;
+  OpcuaConn* cnP = (OpcuaConn*) calloc(1, sizeof(OpcuaConn));
+
+  if (cnP == NULL)
+  {
+    snprintf(errBuf, errBufLen, "out of memory");
+    return NULL;
+  }
+
+  pthread_mutex_init(&cnP->mutex, NULL);
+
+  int prefixLen = (fileBridge == true) ? 1 : strlen(alias) + 2;
+
+  cnP->alias                = strdup(alias);
+  cnP->urlPrefix            = (char*) malloc(prefixLen);
+  cnP->serverUrl            = strdup(urlP->value.s);
+  cnP->publishingIntervalMs = numberMember(serverP, "publishingIntervalMs", 500);
+  cnP->samplingIntervalMs   = numberMember(serverP, "samplingIntervalMs",   250);
+  cnP->receiveFunc          = receiveF;
+  cnP->statusFunc           = statusF;
+
+  if ((cnP->alias == NULL) || (cnP->urlPrefix == NULL) || (cnP->serverUrl == NULL))
+  {
+    snprintf(errBuf, errBufLen, "out of memory");
+    connFree(cnP);
+    return NULL;
+  }
+
+  snprintf(cnP->urlPrefix, prefixLen, "%s%s", (fileBridge == true) ? "" : alias, (fileBridge == true) ? "" : "/");
 
   //
   // open62541's own log lines go to the broker's log - warnings and errors (uaLog). The logger is in the
   // configuration BEFORE the client is made from it: the event loop and the security policies keep the
-  // logger they are given, and UA_Client_new() would make them with its own. Static, and no clear(): the
-  // client's to use, not to free
+  // logger they are given, and UA_Client_new() would make them with its own. The connection's, and no
+  // clear(): the client's to use, not to free
   //
-  logger.log     = uaLog;
-  logger.context = NULL;
-  logger.clear   = NULL;
+  cnP->logger.log     = uaLog;
+  cnP->logger.context = cnP;
+  cnP->logger.clear   = NULL;
 
   UA_ClientConfig config;
 
   memset(&config, 0, sizeof(config));
-  config.logging = &logger;
+  config.logging = &cnP->logger;
 
-  if (opcuaSecurityConfigure(serverP, &config) == false)   // the defaults, the SecureChannel, the user
+  if (opcuaSecurityConfigure(serverP, &config, errBuf, errBufLen) == false)   // the defaults, the SecureChannel, the user
   {
     UA_ClientConfig_clear(&config);
-    return BRIDGE_ERR;
+    connFree(cnP);
+    return NULL;
   }
 
-  config.timeout = 2000;                              // ms - a service call that waits longer has failed
+  config.timeout       = 2000;                        // ms - a service call that waits longer has failed
+  config.clientContext = cnP;                         // what the callbacks get back (UA_Client_getContext)
 
-  client = UA_Client_newWithConfig(&config);          // the config moves into the client
+  cnP->client = UA_Client_newWithConfig(&config);     // the config moves into the client
 
-  if (client == NULL)
-    return BRIDGE_ERR;
-
-  if (pthread_create(&clientThreadId, NULL, clientThread, NULL) != 0)
+  if (cnP->client == NULL)
   {
-    UA_Client_delete(client);
-    client = NULL;
-    return BRIDGE_ERR;
+    snprintf(errBuf, errBufLen, "cannot make an OPC UA client");
+    connFree(cnP);
+    return NULL;
   }
 
-  clientThreadRunning = true;
-  return BRIDGE_OK;
+  if (pthread_create(&cnP->clientThreadId, NULL, clientThread, cnP) != 0)
+  {
+    snprintf(errBuf, errBufLen, "cannot start the client's thread");
+    connFree(cnP);
+    return NULL;
+  }
+
+  cnP->clientThreadRunning = true;
+  return cnP;
 }
 
 
@@ -2283,49 +2370,20 @@ int opcuaTransportOpen(CorNode* serverP, OpcuaReceiveFunc receiveF, OpcuaStatusF
 //
 // opcuaTransportClose -
 //
-void opcuaTransportClose(void)
+void opcuaTransportClose(OpcuaConn* cnP)
 {
-  stopping = true;
+  if (cnP == NULL)
+    return;
 
-  if (clientThreadRunning == true)
+  cnP->stopping = true;
+
+  if (cnP->clientThreadRunning == true)
   {
-    pthread_join(clientThreadId, NULL);
-    clientThreadRunning = false;
+    pthread_join(cnP->clientThreadId, NULL);          // after this no callback of the connection runs
+    cnP->clientThreadRunning = false;
   }
 
-  if (client != NULL)
-  {
-    UA_Client_delete(client);                         // the logger is static, with no clear() to call
-    client = NULL;
-  }
-
-  pthread_mutex_lock(&mutex);
-
-  while (endpoints != NULL)
-  {
-    Endpoint* nextP = endpoints->next;
-
-    free(endpoints->name);
-    free(endpoints->lastWritten);
-    UA_NodeId_clear(&endpoints->nodeId);
-    free(endpoints);
-
-    endpoints = nextP;
-  }
-
-  while (opsHead != NULL)
-  {
-    Op* nextP = opsHead->next;
-    opFree(opsHead);
-    opsHead = nextP;
-  }
-
-  opsTail = NULL;
-  modelVarsDrop(NULL);
-  pthread_mutex_unlock(&mutex);
-
-  free(serverUrl);
-  serverUrl = NULL;
+  connFree(cnP);
 }
 
 
@@ -2334,7 +2392,7 @@ void opcuaTransportClose(void)
 //
 // opcuaTransportEndpointAdd -
 //
-int opcuaTransportEndpointAdd(const char* endpoint, BridgeDirection direction, const char** whyP)
+int opcuaTransportEndpointAdd(OpcuaConn* cnP, const char* endpoint, BridgeDirection direction, const char** whyP)
 {
   UA_NodeId nodeId;
 
@@ -2356,11 +2414,11 @@ int opcuaTransportEndpointAdd(const char* endpoint, BridgeDirection direction, c
   eP->nodeId    = nodeId;
   eP->direction = direction;
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  if (endpointFind(endpoint) != NULL)
+  if (endpointFind(cnP, endpoint) != NULL)
   {
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
     free(eP->name);
     UA_NodeId_clear(&eP->nodeId);
     free(eP);
@@ -2368,12 +2426,12 @@ int opcuaTransportEndpointAdd(const char* endpoint, BridgeDirection direction, c
     return BRIDGE_BAD_INPUT;
   }
 
-  eP->next  = endpoints;
-  endpoints = eP;
+  eP->next  = cnP->endpoints;
+  cnP->endpoints = eP;
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
-  opPush(OpAdd, endpoint, NULL, NULL);
+  opPush(cnP, OpAdd, endpoint, NULL, NULL);
   return BRIDGE_OK;
 }
 
@@ -2383,11 +2441,11 @@ int opcuaTransportEndpointAdd(const char* endpoint, BridgeDirection direction, c
 //
 // opcuaTransportEndpointDel - the broker does not call it yet (Channels come from the file)
 //
-int opcuaTransportEndpointDel(const char* endpoint)
+int opcuaTransportEndpointDel(OpcuaConn* cnP, const char* endpoint)
 {
-  pthread_mutex_lock(&mutex);
-  bool found = (endpointFind(endpoint) != NULL);
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
+  bool found = (endpointFind(cnP, endpoint) != NULL);
+  pthread_mutex_unlock(&cnP->mutex);
 
   return (found == true) ? BRIDGE_UNSUPPORTED : BRIDGE_NOT_FOUND;
 }
@@ -2469,7 +2527,7 @@ static bool jsonToVariant(const char* json, const UA_DataType* typeP, UA_Variant
 //
 // callFailed - a Call that did not happen, or failed: told, and the op freed
 //
-static void callFailed(Op* opP, const char* fmt, ...)
+static void callFailed(OpcuaConn* cnP, Op* opP, const char* fmt, ...)
 {
   char    why[512];
   va_list args;
@@ -2478,10 +2536,10 @@ static void callFailed(Op* opP, const char* fmt, ...)
   vsnprintf(why, sizeof(why), fmt, args);
   va_end(args);
 
-  COR_V("opcua: the Call of '%s' for execution '%s' failed: %s", opP->endpoint, opP->executionId, why);
+  COR_V("opcua '%s': the Call of '%s' for execution '%s' failed: %s", cnP->alias, opP->endpoint, opP->executionId, why);
 
-  if ((callFunc != NULL) && (stopping == false))
-    callFunc(opP->executionId, false, NULL, why);
+  if ((callFunc != NULL))
+    callFunc(cnP->alias, opP->executionId, false, NULL, why);
 
   opFree(opP);
 }
@@ -2493,13 +2551,13 @@ static void callFailed(Op* opP, const char* fmt, ...)
 // methodArguments - a method's InputArguments or OutputArguments property, read: its Arguments (the caller
 // clears *vP); false: the property is not there - a method without such arguments
 //
-static bool methodArguments(const UA_NodeId* methodIdP, const char* which, UA_Variant* vP)
+static bool methodArguments(OpcuaConn* cnP, const UA_NodeId* methodIdP, const char* which, UA_Variant* vP)
 {
   UA_BrowseResult refs;
 
   UA_Variant_init(vP);
 
-  if (browseAll(methodIdP, &refs) == false)
+  if (browseAll(cnP, methodIdP, &refs) == false)
     return false;
 
   bool found = false;
@@ -2515,7 +2573,7 @@ static bool methodArguments(const UA_NodeId* methodIdP, const char* which, UA_Va
     if ((rP->browseName.name.length != strlen(which)) || (memcmp(rP->browseName.name.data, which, rP->browseName.name.length) != 0))
       continue;
 
-    found = (UA_Client_readValueAttribute(client, rP->nodeId.nodeId, vP) == UA_STATUSCODE_GOOD) &&
+    found = (UA_Client_readValueAttribute(cnP->client, rP->nodeId.nodeId, vP) == UA_STATUSCODE_GOOD) &&
             ((vP->type == &UA_TYPES[UA_TYPES_ARGUMENT]) || (UA_Variant_isEmpty(vP) == true));
 
     if (found == false)
@@ -2642,7 +2700,8 @@ typedef struct CallContext
 //
 static void callDone(UA_Client* clientP, void* userdata, UA_UInt32 requestId, UA_CallResponse* crP)
 {
-  (void) clientP;
+  OpcuaConn* cnP = (OpcuaConn*) UA_Client_getContext(clientP);
+
   (void) requestId;
 
   CallContext*  ccP = (CallContext*) userdata;
@@ -2654,7 +2713,7 @@ static void callDone(UA_Client* clientP, void* userdata, UA_UInt32 requestId, UA
 
   if (sc != UA_STATUSCODE_GOOD)
   {
-    callFailed(opP, "the server answered %s", UA_StatusCode_name(sc));
+    callFailed(cnP, opP, "the server answered %s", UA_StatusCode_name(sc));
     UA_Variant_clear(&ccP->outArgs);
     free(ccP);
     return;
@@ -2676,7 +2735,7 @@ static void callDone(UA_Client* clientP, void* userdata, UA_UInt32 requestId, UA
         len += snprintf(&bad[len], sizeof(bad) - len, "%s argument %zu %s", (len == 0) ? " -" : ",", ix + 1, UA_StatusCode_name(rP->inputArgumentResults[ix]));
     }
 
-    callFailed(opP, "the method answered %s%s", UA_StatusCode_name(rP->statusCode), bad);
+    callFailed(cnP, opP, "the method answered %s%s", UA_StatusCode_name(rP->statusCode), bad);
     UA_Variant_clear(&ccP->outArgs);
     free(ccP);
     return;
@@ -2716,13 +2775,13 @@ static void callDone(UA_Client* clientP, void* userdata, UA_UInt32 requestId, UA
   }
 
   if (b.failed == true)
-    callFailed(opP, "out of memory rendering the output");
+    callFailed(cnP, opP, "out of memory rendering the output");
   else
   {
-    COR_V("opcua: the Call of '%s' for execution '%s': %s", opP->endpoint, opP->executionId, (b.s != NULL) ? b.s : "no output");
+    COR_V("opcua '%s': the Call of '%s' for execution '%s': %s", cnP->alias, opP->endpoint, opP->executionId, (b.s != NULL) ? b.s : "no output");
 
-    if ((callFunc != NULL) && (stopping == false))
-      callFunc(opP->executionId, true, b.s, NULL);
+    if ((callFunc != NULL))
+      callFunc(cnP->alias, opP->executionId, true, b.s, NULL);
 
     opFree(opP);
   }
@@ -2816,19 +2875,19 @@ static const char* callInput(const char* json, const UA_Argument* argV, size_t a
 // callRun - a Call, on the client's thread: the method's arguments read, the execution input converted to
 // them, the Call sent - its answer arrives in callDone
 //
-static void callRun(Op* opP)
+static void callRun(OpcuaConn* cnP, Op* opP)
 {
-  if (connected == false)
+  if (cnP->connected == false)
   {
-    callFailed(opP, "the OPC UA server cannot be reached");
+    callFailed(cnP, opP, "the OPC UA server cannot be reached");
     return;
   }
 
   UA_Variant inArgs;
   UA_Variant outArgs;
 
-  methodArguments(&opP->methodId, "InputArguments",  &inArgs);    // not there: a method without input
-  methodArguments(&opP->methodId, "OutputArguments", &outArgs);
+  methodArguments(cnP, &opP->methodId, "InputArguments",  &inArgs);    // not there: a method without input
+  methodArguments(cnP, &opP->methodId, "OutputArguments", &outArgs);
 
   const UA_Argument* argV   = (const UA_Argument*) inArgs.data;
   size_t             argN   = (inArgs.type == &UA_TYPES[UA_TYPES_ARGUMENT]) ? inArgs.arrayLength : 0;
@@ -2847,14 +2906,14 @@ static void callRun(Op* opP)
   {
     UA_Array_delete(inputV, argN, &UA_TYPES[UA_TYPES_VARIANT]);
     UA_Variant_clear(&outArgs);
-    callFailed(opP, "%s", why);
+    callFailed(cnP, opP, "%s", why);
     return;
   }
 
   ccP->opP     = opP;
   ccP->outArgs = outArgs;                             // moves over
 
-  UA_StatusCode sc = UA_Client_call_async(client, opP->objectId, opP->methodId, argN, inputV, callDone, ccP, NULL);
+  UA_StatusCode sc = UA_Client_call_async(cnP->client, opP->objectId, opP->methodId, argN, inputV, callDone, ccP, NULL);
 
   UA_Array_delete(inputV, argN, &UA_TYPES[UA_TYPES_VARIANT]);
 
@@ -2862,7 +2921,7 @@ static void callRun(Op* opP)
   {
     UA_Variant_clear(&ccP->outArgs);
     free(ccP);
-    callFailed(opP, "the Call could not be sent (%s)", UA_StatusCode_name(sc));
+    callFailed(cnP, opP, "the Call could not be sent (%s)", UA_StatusCode_name(sc));
   }
 }
 
@@ -2912,7 +2971,7 @@ static bool nodeIdDecode(const char* from, size_t len, UA_NodeId* idP)
 //
 // opcuaTransportCall -
 //
-int opcuaTransportCall(const char* url, const char* executionId, const char* inputJson)
+int opcuaTransportCall(OpcuaConn* cnP, const char* url, const char* executionId, const char* inputJson)
 {
   static const char prefix[] = "opcua://";
 
@@ -2954,17 +3013,43 @@ int opcuaTransportCall(const char* url, const char* executionId, const char* inp
   opP->methodId    = methodId;
   UA_Variant_init(&opP->value);
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  if (opsTail == NULL)
-    opsHead = opP;
+  if (cnP->opsTail == NULL)
+    cnP->opsHead = opP;
   else
-    opsTail->next = opP;
+    cnP->opsTail->next = opP;
 
-  opsTail = opP;
+  cnP->opsTail = opP;
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// opcuaTransportBridgeOf -
+//
+bool opcuaTransportBridgeOf(const char* url, char* aliasBuf, int aliasBufLen, char* restBuf, int restBufLen)
+{
+  static const char prefix[] = "opcua://";
+
+  if ((url == NULL) || (strncmp(url, prefix, sizeof(prefix) - 1) != 0))
+    return false;
+
+  const char* first = &url[sizeof(prefix) - 1];
+  const char* slash = strchr(first, '/');
+
+  if ((slash == NULL) || (slash == first) || (memchr(first, '=', slash - first) != NULL) || ((slash - first) >= aliasBufLen))
+    return false;                                     // a NodeId first: the plugin's own Bridge's
+
+  memcpy(aliasBuf, first, slash - first);
+  aliasBuf[slash - first] = 0;
+
+  snprintf(restBuf, restBufLen, "%s%s", prefix, &slash[1]);
+  return true;
 }
 
 
@@ -2984,29 +3069,29 @@ void opcuaTransportCallFunc(OpcuaCallFunc callF)
 //
 // opcuaTransportSend -
 //
-int opcuaTransportSend(const char* endpoint, const char* json)
+int opcuaTransportSend(OpcuaConn* cnP, const char* endpoint, const char* json)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  Endpoint* eP = endpointFind(endpoint);
+  Endpoint* eP = endpointFind(cnP, endpoint);
 
   if (eP == NULL)
   {
     //
     // A Variable of a model that writes back (an AssetChannel's attribute made from it)
     //
-    ModelVar* mvP = modelVarFind(endpoint);
+    ModelVar* mvP = modelVarFind(cnP, endpoint);
 
     if (mvP == NULL)
     {
-      pthread_mutex_unlock(&mutex);
+      pthread_mutex_unlock(&cnP->mutex);
       return BRIDGE_NOT_FOUND;
     }
 
     const UA_DataType* typeP    = mvP->dataType;
     bool               writable = mvP->writable;
 
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
 
     if (writable == false)
       return BRIDGE_UNSUPPORTED;                      // read-only at the server: nothing to send it with
@@ -3017,25 +3102,25 @@ int opcuaTransportSend(const char* endpoint, const char* json)
     if ((typeP == NULL) || (jsonToVariant(json, typeP, &value) == false))
       return BRIDGE_BAD_INPUT;
 
-    opPush(OpWrite, endpoint, &value, strdup(json));
+    opPush(cnP, OpWrite, endpoint, &value, strdup(json));
     return BRIDGE_OK;
   }
 
   if ((eP->kind == EndpointModel) || (eP->refused == true))
   {
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
     return BRIDGE_BAD_INPUT;
   }
 
   if ((eP->ready == false) || (eP->dataType == NULL))
   {
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
     return BRIDGE_ERR;                                // not connected, or not read yet
   }
 
   const UA_DataType* typeP = eP->dataType;
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   UA_Variant value;
   UA_Variant_init(&value);
@@ -3043,7 +3128,7 @@ int opcuaTransportSend(const char* endpoint, const char* json)
   if (jsonToVariant(json, typeP, &value) == false)
     return BRIDGE_BAD_INPUT;
 
-  opPush(OpWrite, endpoint, &value, strdup(json));
+  opPush(cnP, OpWrite, endpoint, &value, strdup(json));
   return BRIDGE_OK;
 }
 
@@ -3053,13 +3138,13 @@ int opcuaTransportSend(const char* endpoint, const char* json)
 //
 // opcuaTransportInventory -
 //
-int opcuaTransportInventory(const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen)
+int opcuaTransportInventory(OpcuaConn* cnP, const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen)
 {
   *jsonP = NULL;
 
-  if (connected == false)
+  if (cnP->connected == false)
   {
-    notConnected(errBuf, errBufLen);
+    notConnected(cnP, errBuf, errBufLen);
     return BRIDGE_ERR;
   }
 
@@ -3087,13 +3172,13 @@ int opcuaTransportInventory(const char* from, int depth, int timeoutMs, char** j
   opP->invP = reqP;
   UA_Variant_init(&opP->value);
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  if (opsTail == NULL)
-    opsHead = opP;
+  if (cnP->opsTail == NULL)
+    cnP->opsHead = opP;
   else
-    opsTail->next = opP;
-  opsTail = opP;
+    cnP->opsTail->next = opP;
+  cnP->opsTail = opP;
 
   //
   // Waited for, up to timeoutMs - past it the request is left to the client's thread to free
@@ -3109,18 +3194,18 @@ int opcuaTransportInventory(const char* from, int depth, int timeoutMs, char** j
     until.tv_nsec -= 1000000000;
   }
 
-  while ((reqP->done == false) && (pthread_cond_timedwait(&reqP->cond, &mutex, &until) == 0))
+  while ((reqP->done == false) && (pthread_cond_timedwait(&reqP->cond, &cnP->mutex, &until) == 0))
     ;
 
   if (reqP->done == false)
   {
     reqP->abandoned = true;
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
     snprintf(errBuf, errBufLen, "the OPC UA server did not answer within %d ms", timeoutMs);
     return BRIDGE_ERR;
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   int r = reqP->r;
 

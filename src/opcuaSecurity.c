@@ -26,7 +26,7 @@
 #include <open62541/client_config_default.h>
 #include <open62541/plugin/pki_default.h>
 
-#include "corLog/corLog.h"                            // COR_E, COR_W
+#include "corLog/corLog.h"                            // COR_W
 #include "corTree/CorNode.h"                          // CorNode
 #include "corTree/corTreeLookup.h"                    // corTreeLookup
 
@@ -80,7 +80,7 @@ static bool fileLoad(const char* path, UA_ByteString* bsP)
 //
 // str - a string member, or NULL; *badP when it is there and is not a non-empty string
 //
-static const char* str(CorNode* objectP, const char* name, bool* badP)
+static const char* str(CorNode* objectP, const char* name, bool* badP, char* why, int whySize)
 {
   CorNode* memberP = (objectP != NULL) ? corTreeLookup(objectP, name) : NULL;
 
@@ -89,7 +89,7 @@ static const char* str(CorNode* objectP, const char* name, bool* badP)
 
   if ((memberP->type != CorString) || (memberP->value.s[0] == 0))
   {
-    COR_E("opcua: server.%s is not a non-empty string", name);
+    snprintf(why, whySize, "server.%s is not a non-empty string", name);
     *badP = true;
     return NULL;
   }
@@ -103,25 +103,28 @@ static const char* str(CorNode* objectP, const char* name, bool* badP)
 //
 // userConfigure - "user": a username and a password (or the file holding it); none: anonymous
 //
-static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureChannel)
+static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureChannel, char* why, int whySize)
 {
   if (userP == NULL)
     return true;
 
   if (userP->type != CorObject)
   {
-    COR_E("opcua: server.user is an object: { \"username\", \"password\" | \"passwordFile\" }");
+    snprintf(why, whySize, "server.user is an object: { \"username\", \"password\" | \"passwordFile\" }");
     return false;
   }
 
   bool        bad          = false;
-  const char* username     = str(userP, "username", &bad);
-  const char* password     = str(userP, "password", &bad);
-  const char* passwordFile = str(userP, "passwordFile", &bad);
+  const char* username     = str(userP, "username", &bad, why, whySize);
+  const char* password     = str(userP, "password", &bad, why, whySize);
+  const char* passwordFile = str(userP, "passwordFile", &bad, why, whySize);
 
-  if ((bad == true) || (username == NULL) || ((password == NULL) == (passwordFile == NULL)))
+  if (bad == true)                                    // why says which member
+    return false;
+
+  if ((username == NULL) || ((password == NULL) == (passwordFile == NULL)))
   {
-    COR_E("opcua: server.user has a 'username' and one of 'password' and 'passwordFile'");
+    snprintf(why, whySize, "server.user has a 'username' and one of 'password' and 'passwordFile'");
     return false;
   }
 
@@ -133,7 +136,7 @@ static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureC
 
     if (fileLoad(passwordFile, &bs) == false)
     {
-      COR_E("opcua: server.user.passwordFile '%s' cannot be read", passwordFile);
+      snprintf(why, whySize, "server.user.passwordFile '%s' cannot be read", passwordFile);
       return false;
     }
 
@@ -170,7 +173,7 @@ static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureC
 
   if (sc != UA_STATUSCODE_GOOD)
   {
-    COR_E("opcua: the user cannot be configured (%s)", UA_StatusCode_name(sc));
+    snprintf(why, whySize, "the user cannot be configured (%s)", UA_StatusCode_name(sc));
     return false;
   }
 
@@ -183,20 +186,22 @@ static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureC
 //
 // opcuaSecurityConfigure -
 //
-bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
+bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP, char* why, int whySize)
 {
+  snprintf(why, whySize, "out of memory");          // what a refusal that says nothing else was
+
   CorNode* securityP = (serverP != NULL) ? corTreeLookup(serverP, "security") : NULL;
   CorNode* userP     = (serverP != NULL) ? corTreeLookup(serverP, "user")     : NULL;
 
   if ((securityP != NULL) && (securityP->type != CorObject))
   {
-    COR_E("opcua: server.security is an object");
+    snprintf(why, whySize, "server.security is an object");
     return false;
   }
 
   bool        bad    = false;
-  const char* mode   = str(securityP, "mode", &bad);
-  const char* policy = str(securityP, "policy", &bad);
+  const char* mode   = str(securityP, "mode", &bad, why, whySize);
+  const char* policy = str(securityP, "policy", &bad, why, whySize);
 
   if (bad == true)
     return false;
@@ -211,7 +216,7 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
     securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
   else
   {
-    COR_E("opcua: server.security.mode is None, Sign or SignAndEncrypt - not '%s'", mode);
+    snprintf(why, whySize, "server.security.mode is None, Sign or SignAndEncrypt - not '%s'", mode);
     return false;
   }
 
@@ -221,12 +226,15 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
   if (securityMode == UA_MESSAGESECURITYMODE_NONE)
   {
     if (UA_ClientConfig_setDefault(configP) != UA_STATUSCODE_GOOD)
+    {
+      snprintf(why, whySize, "the client's default configuration cannot be made");
       return false;
+    }
 
     configP->securityMode      = UA_MESSAGESECURITYMODE_NONE;
     configP->securityPolicyUri = UA_STRING_ALLOC("http://opcfoundation.org/UA/SecurityPolicy#None");
 
-    return userConfigure(userP, configP, false);
+    return userConfigure(userP, configP, false, why, whySize);
   }
 
   if (policy == NULL)
@@ -234,26 +242,29 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
 
   if ((strcmp(policy, "Basic256Sha256") != 0) && (strcmp(policy, "Aes128_Sha256_RsaOaep") != 0) && (strcmp(policy, "Aes256_Sha256_RsaPss") != 0))
   {
-    COR_E("opcua: server.security.policy is Basic256Sha256 (the default), Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss - not '%s'", policy);
+    snprintf(why, whySize, "server.security.policy is Basic256Sha256 (the default), Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss - not '%s'", policy);
     return false;
   }
 
-  const char* certificate    = str(securityP, "certificate", &bad);
-  const char* privateKey     = str(securityP, "privateKey", &bad);
-  const char* applicationUri = str(securityP, "applicationUri", &bad);
+  const char* certificate    = str(securityP, "certificate", &bad, why, whySize);
+  const char* privateKey     = str(securityP, "privateKey", &bad, why, whySize);
+  const char* applicationUri = str(securityP, "applicationUri", &bad, why, whySize);
   CorNode*    trustListP     = corTreeLookup(securityP, "trustList");
   CorNode*    trustAnyP      = corTreeLookup(securityP, "trustAny");
   bool        trustAny       = (trustAnyP != NULL) && (trustAnyP->type == CorBoolean) && (trustAnyP->value.b == true);
 
-  if ((bad == true) || (certificate == NULL) || (privateKey == NULL) || (applicationUri == NULL))
+  if (bad == true)                                    // why says which member
+    return false;
+
+  if ((certificate == NULL) || (privateKey == NULL) || (applicationUri == NULL))
   {
-    COR_E("opcua: server.security mode %s needs the client's 'certificate', its 'privateKey' and the 'applicationUri' the certificate names", mode);
+    snprintf(why, whySize, "server.security mode %s needs the client's 'certificate', its 'privateKey' and the 'applicationUri' the certificate names", mode);
     return false;
   }
 
   if ((trustListP != NULL) && (trustListP->type != CorArray))
   {
-    COR_E("opcua: server.security.trustList is an array of certificate files");
+    snprintf(why, whySize, "server.security.trustList is an array of certificate files");
     return false;
   }
 
@@ -264,7 +275,7 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
 
   if ((trusted == 0) && (trustAny == false))
   {
-    COR_E("opcua: server.security.trustList is empty - name the server certificates to trust, or say \"trustAny\": true to accept any (and be open to a server that is not the one meant)");
+    snprintf(why, whySize, "server.security.trustList is empty - name the server certificates to trust, or say \"trustAny\": true to accept any (and be open to a server that is not the one meant)");
     return false;
   }
 
@@ -282,13 +293,13 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
 
   if ((ok == true) && (fileLoad(certificate, &cert) == false))
   {
-    COR_E("opcua: server.security.certificate '%s' cannot be read", certificate);
+    snprintf(why, whySize, "server.security.certificate '%s' cannot be read", certificate);
     ok = false;
   }
 
   if ((ok == true) && (fileLoad(privateKey, &key) == false))
   {
-    COR_E("opcua: server.security.privateKey '%s' cannot be read", privateKey);
+    snprintf(why, whySize, "server.security.privateKey '%s' cannot be read", privateKey);
     ok = false;
   }
 
@@ -296,7 +307,7 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
   {
     if ((itemP->type != CorString) || (fileLoad(itemP->value.s, &trustV[ix]) == false))
     {
-      COR_E("opcua: server.security.trustList: '%s' cannot be read", (itemP->type == CorString) ? itemP->value.s : "(not a string)");
+      snprintf(why, whySize, "server.security.trustList: '%s' cannot be read", (itemP->type == CorString) ? itemP->value.s : "(not a string)");
       ok = false;
     }
     else
@@ -311,7 +322,7 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
 
     if (sc != UA_STATUSCODE_GOOD)
     {
-      COR_E("opcua: the client's certificate and key cannot be used (%s)", UA_StatusCode_name(sc));
+      snprintf(why, whySize, "the client's certificate and key cannot be used (%s)", UA_StatusCode_name(sc));
       ok = false;
     }
     else
@@ -355,5 +366,5 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP)
   configP->securityMode      = securityMode;
   configP->securityPolicyUri = UA_STRING_ALLOC(uri);
 
-  return userConfigure(userP, configP, true);
+  return userConfigure(userP, configP, true, why, whySize);
 }
