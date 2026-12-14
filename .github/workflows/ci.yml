@@ -81,6 +81,13 @@ jobs:
           mkdir -p /opt/seamware/plugins /opt/seamware/etc
           make di
 
+      #
+      # The mongo service is a replica set (coraine's CI image of it) that answers nothing until it is initiated
+      # and has elected itself primary - coraine's script does both, and waits
+      #
+      - name: Initiate the mongo replica set
+        run: stack/coraine/.github/scripts/mongo-rs-init.sh
+
       - name: Functional tests
         working-directory: stack/bridge
         #
