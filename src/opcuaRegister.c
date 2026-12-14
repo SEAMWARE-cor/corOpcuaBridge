@@ -94,7 +94,7 @@ static void opcuaReceive(const char* endpoint, const char* json, int64_t timeNs)
 
 // -----------------------------------------------------------------------------
 //
-// opcuaStatus - the transport says whether an endpoint can be carried, and why not: GET /ngsi-ld/v1/channels
+// opcuaStatus - the transport says whether an endpoint can be carried, and why not: GET /ngsi-ld/ex/v1/channels
 // (or /assetChannels) shows it - the server cannot be reached, has no such node, is back
 //
 static void opcuaStatus(const char* endpoint, bool available, const char* reason)
@@ -308,7 +308,7 @@ static bool channelInfoNone(const char* info, const char** whyP)
 
 // -----------------------------------------------------------------------------
 //
-// channelRefused - say on the Channel why it is not carried: GET /ngsi-ld/v1/channels shows it
+// channelRefused - say on the Channel why it is not carried: GET /ngsi-ld/ex/v1/channels shows it
 //
 // channelStatusIn (ABI 12) - from inside channelAddInfo, before it refuses, or at any time later from a
 // thread of the plugin's own: a peer that turns out not to have the endpoint, one that cannot be
@@ -336,7 +336,7 @@ static void channelRefused(const char* endpoint, const char* why)
 // Once per Channel, after init. For BridgeDirectionIn or Both the plugin subscribes and calls sampleIn
 // from then on; for Out, publish() must work. Topics only here: a service or an action is
 // BRIDGE_UNSUPPORTED, and the broker marks such a Channel dormant - as it does on BRIDGE_BAD_INPUT, with
-// the reason in GET /ngsi-ld/v1/channels.
+// the reason in GET /ngsi-ld/ex/v1/channels.
 //
 static int opcuaChannelAddInfo(const char* endpoint, BridgeChannelKind kind, BridgeDirection direction, const char* info)
 {

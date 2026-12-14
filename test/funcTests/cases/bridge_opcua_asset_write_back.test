@@ -95,7 +95,7 @@ echo
 
 echo "07. GET /assetChannels - both, two values out; the writes' echoes no values in (one: step 06)"
 echo "============================================================================================="
-curl -s "localhost:$OPCUA_PORT/ngsi-ld/v1/assetChannels" | python3 -c 'import sys, json
+curl -s "localhost:$OPCUA_PORT/ngsi-ld/ex/v1/assetChannels" | python3 -c 'import sys, json
 c = json.load(sys.stdin)[0]
 print(c["channelTarget"], c["status"], c.get("channelDirection"), "valuesOut=%s valuesIn=%s" % (c.get("valuesOut"), c.get("valuesIn")))'
 echo "The server's writes:"

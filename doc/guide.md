@@ -86,8 +86,8 @@ broker what to make:
 **Look.**
 
     curl localhost:1026/ngsi-ld/v1/entities/urn:ngsi-ld:Tank:T1
-    curl localhost:1026/ngsi-ld/v1/channels           # the Channels, and how each one is doing
-    curl localhost:1026/ngsi-ld/v1/assetChannels      # the AssetChannels, likewise
+    curl localhost:1026/ngsi-ld/ex/v1/channels           # the Channels, and how each one is doing
+    curl localhost:1026/ngsi-ld/ex/v1/assetChannels      # the AssetChannels, likewise
 
 ## 4. Variables - Channels
 
@@ -351,8 +351,8 @@ the server's user token policy encrypts it.
 Each Channel and AssetChannel says how it is doing:
 
 ```bash
-curl localhost:1026/ngsi-ld/v1/channels
-curl localhost:1026/ngsi-ld/v1/assetChannels
+curl localhost:1026/ngsi-ld/ex/v1/channels
+curl localhost:1026/ngsi-ld/ex/v1/assetChannels
 ```
 
 ```json
@@ -466,7 +466,7 @@ What is worth trying, and what to send back:
    model read again? A wrong password, an untrusted certificate - is the reason clear?
 
 Send back, for anything that surprised you: the `bridges.json` (without the password), the output of
-`GET /ngsi-ld/v1/channels` and `/assetChannels`, the entities in question, and the broker's log (`-v`).
+`GET /ngsi-ld/ex/v1/channels` and `/assetChannels`, the entities in question, and the broker's log (`-v`).
 
 The test server in this repository is a quick way to see everything working before your own:
 

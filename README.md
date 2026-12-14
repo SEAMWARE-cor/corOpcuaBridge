@@ -137,7 +137,7 @@ by itself ([AssetChannels § 4](https://github.com/SEAMWARE/coraine/blob/main/do
 - **A server that is not up** does not hold the broker's startup: every endpoint is dormant, its
   `statusReason` "the OPC UA server ... cannot be reached", until the client connects - it tries every 2 s.
   A lost connection is reconnected, and every endpoint set up again (a model is browsed again).
-- **Why an endpoint is dormant** is on `GET /ngsi-ld/v1/channels` (and `/assetChannels`): not a NodeId,
+- **Why an endpoint is dormant** is on `GET /ngsi-ld/ex/v1/channels` (and `/assetChannels`): not a NodeId,
   a node the server does not have, a node that is neither a Variable nor an Object, a server that cannot be
   reached (bridge ABI 12, `channelStatusIn`).
 - **No echo.** The bridge's own Write comes back from the server as a change; it is not taken in as a
