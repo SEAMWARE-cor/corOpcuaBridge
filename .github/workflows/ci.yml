@@ -59,7 +59,11 @@ jobs:
 
       - name: Clone and build the cor libs
         working-directory: stack/corLibs
-        run: ./bootstrap.sh
+        #
+        # COR_LIBS_KEEP: bootstrap.sh clones corOpcuaBridge too (corLibs 0854b7b, 2026-10-17), and would check out main over
+        # stack/corOpcuaBridge - this PR. Without it the job built and tested main.
+        #
+        run: COR_LIBS_KEEP=corOpcuaBridge ./bootstrap.sh
 
       #
       # Seconds, and first: it names a broken contract as such, before the full build can fail on it
