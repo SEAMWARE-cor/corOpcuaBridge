@@ -29,7 +29,7 @@ brokerStart
 --RUN--
 echo "01. No server - the Channel is dormant: the server cannot be reached"
 echo "===================================================================="
-sleep 1
+channelsAwait " dormant " 2
 channels
 echo
 echo
@@ -48,8 +48,7 @@ echo
 echo "03. The server stops - the Channels are dormant again; PATCH setpoint is stored, sent to nobody"
 echo "=============================================================================================="
 serverStop
-channelsAwait() { local i; for ((i = 0; i < 150; i++)); do [ "$(channels | grep -c "$1")" = 2 ] && return 0; sleep 0.1; done; channels >&2; }
-channelsAwait "dormant.*cannot be reached"
+channelsAwait " dormant .*cannot be reached" 2
 attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 70}'
 entityGet urn:ngsi-ld:Tank:T1 setpoint keyValues
 echo
@@ -59,7 +58,7 @@ echo
 echo "04. The server is back - the Write of 03 did not wait for it; the next one arrives"
 echo "===================================================================================="
 serverStart
-channelsAwait " available "
+channelsAwait " available " 2
 attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 71}'
 deviceAwaitWrite "ns=2;s=Tank1.Setpoint" 71 > /dev/null
 deviceWrites

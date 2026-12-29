@@ -241,6 +241,23 @@ for c in sorted(json.load(sys.stdin), key=lambda c: c["channelTarget"]):
 
 # -----------------------------------------------------------------------------
 #
+# channelsAwait <regex> [count] - wait until <count> Channels (default 1) have the regex in their line of channels (20 s)
+#
+channelsAwait() {
+  local i
+
+  for ((i = 0; i < 200; i++)); do
+    [ "$(channels | grep -c -- "$1")" = "${2:-1}" ] && return 0
+    sleep 0.1
+  done
+
+  echo "channelsAwait: no ${2:-1} with '$1' after 20s: $(channels)" >&2
+  return 1
+}
+
+
+# -----------------------------------------------------------------------------
+#
 # inventory [query] - GET /admin/bridges/opcua/inventory[?query]: the HTTP status, then the body (the broker
 # started with --apiPlugins admin)
 #
