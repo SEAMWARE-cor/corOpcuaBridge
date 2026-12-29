@@ -936,12 +936,97 @@ COR_TEST(referencesAPageAtATime)
   settled();
   testBrokerForget();
 
-  __UA_Client_ServiceMock = nextRefused;              // what came before it is kept
+  __UA_Client_ServiceMock = nextRefused;              // half a model is not handed over: the entities would lose what they have
   nextFails               = UA_STATUSCODE_BADCONTINUATIONPOINTINVALID;
   add("ns=2;s=Press", BridgeDirectionIn);
-  COR_CHECK(await("channelStatusIn opcua ns=2;s=Press 0 -\n"));
-  COR_CHECK(count(said(), "\"node\":\"variable\"") < 9);
+  COR_CHECK(testBrokerAwait("channelStatusIn opcua ns=2;s=Press 1 the model under 'ns=2;s=Press' could not be read\n", 1000));
+  COR_CHECK(strstr(said(), "sampleIn") == NULL);
   __UA_Client_ServiceMock = NULL;
+  ended();
+}
+
+
+
+//
+// Pages with nothing in them - an empty array, not none - first, between and last: Part 4, 5.8.3 lets a server hand them out
+//
+static UA_ReferenceDescription* pressRefs     = NULL;
+static size_t                   pressRefsSize = 0;
+static int                      nextCalls     = 0;
+static bool                     endless       = false;
+
+static void emptyPages(UA_Client* cP, const void* reqP, const UA_DataType* reqT, void* respP, const UA_DataType* respT)
+{
+  if (reqT == T(BROWSENEXTREQUEST))
+  {
+    UA_BrowseNextResponse* nextP = (UA_BrowseNextResponse*) respP;
+    int                    page  = __atomic_add_fetch(&nextCalls, 1, __ATOMIC_ACQ_REL);
+
+    UA_BrowseNextResponse_init(nextP);
+    nextP->results               = UA_BrowseResult_new();
+    nextP->resultsSize           = 1;
+    nextP->results[0].references = (UA_ReferenceDescription*) UA_EMPTY_ARRAY_SENTINEL;
+
+    if ((page == 2) && (endless == false))
+    {
+      nextP->results[0].references     = pressRefs;
+      nextP->results[0].referencesSize = pressRefsSize;
+    }
+
+    if ((page < 4) || (endless == true))
+      nextP->results[0].continuationPoint = UA_BYTESTRING_ALLOC("more");
+    return;
+  }
+
+  __real___UA_Client_Service(cP, reqP, reqT, respP, respT);
+
+  if (reqT == T(BROWSEREQUEST))
+  {
+    UA_NodeId        press = nodeId("Press");
+    UA_BrowseResult* rP    = ((UA_BrowseResponse*) respP)->results;
+
+    if (UA_NodeId_equal(&((const UA_BrowseRequest*) reqP)->nodesToBrowse[0].nodeId, &press) == true)
+    {
+      if (endless == true)
+        UA_Array_delete(rP->references, rP->referencesSize, T(REFERENCEDESCRIPTION));
+      else
+      {
+        pressRefs     = rP->references;
+        pressRefsSize = rP->referencesSize;
+      }
+
+      nextCalls             = 0;
+      rP->references        = (UA_ReferenceDescription*) UA_EMPTY_ARRAY_SENTINEL;
+      rP->referencesSize    = 0;
+      rP->continuationPoint = UA_BYTESTRING_ALLOC("more");
+    }
+  }
+}
+
+COR_TEST(pagesWithNothingInThem)
+{
+  serverNew();
+  objectAdd(NULL, "Press", 0, NULL);
+  doubleAdd("Press", "Speed", 1, false);
+  opcuaTestStart();
+  __UA_Client_ServiceMock = emptyPages;
+  COR_CHECK(strstr(inventoryOf("ns=2;s=Press", 1, 3000), "\"name\":\"Speed\"") != NULL);
+  __UA_Client_ServiceMock = NULL;
+  ended();
+}
+
+//
+// A server that always has one more page: the plugin is closed all the same, and it is not asked for ever
+//
+COR_TEST(pagesWithoutEnd)
+{
+  serverNew();
+  objectAdd(NULL, "Press", 0, NULL);
+  opcuaTestStart();
+  endless                 = true;
+  __UA_Client_ServiceMock = emptyPages;
+  add("ns=2;s=Press", BridgeDirectionIn);
+  COR_CHECK(await("channelStatusIn opcua ns=2;s=Press 1 the model under 'ns=2;s=Press' could not be read\n"));
   ended();
 }
 
@@ -1355,6 +1440,31 @@ COR_TEST(anInventoryNotWaitedFor)
 //
 // The connection
 //
+// What the server has sent when the plugin disconnects is still taken in, inside the disconnect: its item is there
+//
+static UA_StatusCode disconnectLater(UA_Client* cP)
+{
+  struct timespec ts = { 0, 50 * 1000 * 1000 };
+
+  doubleSet("Level", 2);
+  nanosleep(&ts, NULL);                               // the notification is in the client's socket
+  return __real_UA_Client_disconnect(cP);
+}
+
+COR_TEST(aChangeAsThePluginDisconnects)
+{
+  serverNew();
+  doubleAdd(NULL, "Level", 1, false);
+  opcuaTestStart();
+  add("ns=2;s=Level", BridgeDirectionIn);
+  COR_CHECK(await("sampleIn opcua ns=2;s=Level 1 " AT "\n"));
+  UA_Client_disconnectMock = disconnectLater;
+  driver.close();
+  UA_Client_disconnectMock = NULL;
+  serverEnd();
+}
+
+
 
 //
 // Why there is no connection is said once per endpoint, not on every try - and to one that is added in the meantime
