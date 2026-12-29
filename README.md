@@ -164,8 +164,9 @@ the above, `security` and `user` included:
   `statusReason` "the OPC UA server ... cannot be reached", until the client connects - it tries every 2 s.
   A lost connection is reconnected, and every endpoint set up again (a model is browsed again).
 - **Why an endpoint is dormant** is on `GET /ngsi-ld/ex/v1/channels` (and `/assetChannels`): not a NodeId,
-  a node the server does not have, a node that is neither a Variable nor an Object, a server that cannot be
-  reached (bridge ABI 12, `channelStatusIn`).
+  a node the server does not have, or does not answer for, a node that is neither a Variable nor an Object, a
+  Variable the server does not monitor, a model it could not be asked all of, a server that cannot be reached, or
+  gives no subscription (bridge ABI 12, `channelStatusIn`).
 - **A deleted channel** is let go of at once (the same endpoint can be carried again right away); the client's
   thread deletes its monitored items on the server.
 - **No echo.** The bridge's own Write comes back from the server as a change; it is not taken in as a
@@ -194,9 +195,21 @@ the coraine-dev package's source. `OPEN62541=<dir>` builds against open62541 unp
 
 ## Testing
 
-    make test
+    make                 # opcua.so
+    make unit            # the unit tests: no broker - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... those that need no OPC UA server, under valgrind (T="<text> ...": others)
+    make test            # the functional tests: a broker with this plugin (python3, curl, mongosh)
+    make coverage        # both, and the lines of each source file that they ran
 
-Starts the tests' OPC UA server (`test/opcuaTestServer.c`: a press and a tank, its SourceTimestamps fixed,
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side: it writes down every call the plugin makes, and a test checks what was said. On the other side is
+an OPC UA server in the test's own process (`test/unitTests/opcuaTest.c`, open62541): each test makes the nodes it
+needs, changes them, and sees what was written to them. What a server does not do by itself - a read not answered,
+no subscription, references in pages - and what the system does not - no memory, no thread - is a mock
+(`test/unitTests/mocks.h`).
+
+`make test` starts the tests' OPC UA server (`test/opcuaTestServer.c`: a press and a tank, its SourceTimestamps fixed,
 its values changed and its Writes recorded by the tests; secure, with certificates and a password it makes
 for the run, for the security test) on port 14840, and `coraine` (from `PATH`) on port
 19026 with ramDB, loading `./opcua.so` by path, and runs `test/funcTests/cases/*.test` with corTest.

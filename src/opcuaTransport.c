@@ -22,7 +22,8 @@
 // - an endpoint added, a value written - are put in a queue the thread empties between iterations of the
 // client. Nothing a broker thread does waits on the server.
 //
-#include <ctype.h>                                    // isalnum
+#include <ctype.h>                                    // isalnum, isxdigit
+#include <errno.h>                                    // errno
 #include <math.h>                                     // isfinite
 #include <pthread.h>                                  // pthread_*
 #include <stdarg.h>                                   // va_list
@@ -117,6 +118,22 @@ static void bufPrintf(Buf* bP, const char* fmt, ...)
 }
 
 //
+// bufNumber - a number, with the fewest digits that are it: 230.1, not 230.10000610351562 - a Float has 6 to 9, a Double 15 to 17
+//
+static void bufNumber(Buf* bP, double d, bool single)
+{
+  char text[64];
+  int  digits = (single == true) ? 6 : 15;
+  int  max    = (single == true) ? 9 : 17;
+
+  do
+    snprintf(text, sizeof(text), "%.*g", digits++, d);
+  while ((digits <= max) && ((single == true) ? (strtof(text, NULL) != (float) d) : (strtod(text, NULL) != d)));
+
+  bufStr(bP, text);
+}
+
+//
 // bufJsonString - a JSON string, escaped; 'n' bytes of 's' (UA_String is not NUL-terminated)
 //
 static void bufJsonString(Buf* bP, const char* s, size_t n)
@@ -173,18 +190,30 @@ static char* nodeIdText(const UA_NodeId* idP)
 
 // -----------------------------------------------------------------------------
 //
-// isoTime - a UA_DateTime as ISO 8601, UTC, milliseconds
+// isoTime - a UA_DateTime as ISO 8601, UTC, milliseconds; false: ISO 8601 has no such year (OPC UA's "no end": the largest there is)
 //
-static void isoTime(UA_DateTime t, char* buf, size_t size)   // buf: 64 bytes
+static bool isoTime(UA_DateTime t, char* buf, size_t size)   // buf: 64 bytes
 {
   UA_DateTimeStruct d = UA_DateTime_toStruct(t);
 
+  if ((d.year < 1) || (d.year > 9999))
+    return false;
+
   snprintf(buf, size, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ", d.year, d.month, d.day, d.hour, d.min, d.sec, d.milliSec);
+  return true;
 }
 
+//
+// unixNs - a SourceTimestamp as nanoseconds since 1970; 0: there is none (0 is OPC UA's "no time"), or it is centuries away
+//
 static int64_t unixNs(UA_DateTime t)
 {
-  return (t == 0) ? 0 : (int64_t) (t - UA_DATETIME_UNIX_EPOCH) * 100;
+  if (t <= 0)
+    return 0;
+
+  int64_t since = t - UA_DATETIME_UNIX_EPOCH;
+
+  return ((since > INT64_MAX / 100) || (since < INT64_MIN / 100)) ? 0 : since * 100;
 }
 
 
@@ -216,7 +245,7 @@ static bool scalarJson(Buf* bP, const UA_DataType* typeP, const void* p)
     if (isfinite(d) == 0)
       bufStr(bP, "null");
     else
-      bufPrintf(bP, "%.17g", d);
+      bufNumber(bP, d, typeP->typeKind == UA_DATATYPEKIND_FLOAT);
     return true;
   }
 
@@ -228,7 +257,9 @@ static bool scalarJson(Buf* bP, const UA_DataType* typeP, const void* p)
   {
     char iso[64];
 
-    isoTime(*(const UA_DateTime*) p, iso, sizeof(iso));
+    if (isoTime(*(const UA_DateTime*) p, iso, sizeof(iso)) == false)
+      return false;
+
     bufJsonString(bP, iso, strlen(iso));
     return true;
   }
@@ -317,6 +348,7 @@ typedef struct Endpoint
   const UA_DataType*  dataType;                       // a Variable's: what a published value is converted to
   char*               lastWritten;                    // the JSON of the last value written: its echo is not a sample
   bool                refused;                        // the server has no such node, or it is no Variable/Object
+  bool                unreachableTold;                  // the broker has been told why there is no connection. The client's thread's
   BridgeDirection     direction;                      // a model's: Both - its Variables are written to (write-back)
   bool                deleted;                        // the broker stopped carrying it: found no more, freed by the client's thread (OpDel)
   struct Endpoint*    next;
@@ -352,7 +384,7 @@ typedef struct ItemContext
   char*   endpoint;                                   // the broker's endpoint: a Variable, or a model's root
   char*   nodeId;                                     // the monitored Variable, as text (a model's values name it)
   bool    model;                                      // a variable of a model: { "values": [ ... ] }
-  bool    first;                                      // the first notification: the value at creation - skipped for a model (the model has it)
+  char*   modelValue;                                 // of a model: the value the model was read with - the first notification, if it still is that, is skipped
   const void* ownerP;                                 // its Endpoint
   UA_UInt32   monitoredItemId;                        // on the server - deleted with its Endpoint (OpDel)
   struct ItemContext* next;
@@ -399,7 +431,7 @@ typedef struct Op
   UA_NodeId   objectId;                               // OpCall
   UA_NodeId   methodId;                               // OpCall
   UA_Variant  value;                                  // OpWrite
-  char*       json;                                   // OpWrite: what the broker sent - for the echo
+  char*       json;                                   // OpCall: the input
   struct Op*  next;
 } Op;
 
@@ -536,62 +568,76 @@ static void modelVarsDrop(OpcuaConn* cnP, const void* ownerP)
 
 // -----------------------------------------------------------------------------
 //
-// endpointNames - the endpoints' names, a NULL-terminated copy (malloc'd, each one too)
+// endpointNext - the endpoint after 'eP' (NULL: the first) that is not deleted, for the client's thread to walk the list with no
+// lock held while it sets one up: a broker's thread puts endpoints first in the list, and only the client's thread frees them
 //
-static char** endpointNames(OpcuaConn* cnP)
+static Endpoint* endpointNext(OpcuaConn* cnP, Endpoint* eP)
 {
   pthread_mutex_lock(&cnP->mutex);
 
-  int count = 0;
-
-  for (Endpoint* eP = cnP->endpoints; eP != NULL; eP = eP->next)
-    count++;
-
-  char** names = (char**) calloc(count + 1, sizeof(char*));
-  int    n     = 0;
-
-  for (Endpoint* eP = cnP->endpoints; (eP != NULL) && (names != NULL); eP = eP->next)
-  {
-    if (eP->deleted == false)
-      names[n++] = strdup(eP->name);
-  }
+  eP = (eP == NULL) ? cnP->endpoints : eP->next;
+  while ((eP != NULL) && (eP->deleted == true))
+    eP = eP->next;
 
   pthread_mutex_unlock(&cnP->mutex);
-  return names;
+  return eP;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// opPush - queue a broker call for the client's thread; takes json and value over
+// connectedSet / isConnected - the client's thread says it, a broker's asks
 //
-static void opPush(OpcuaConn* cnP, OpType type, const char* endpoint, UA_Variant* valueP, char* json)
+static void connectedSet(OpcuaConn* cnP, bool connected)
+{
+  pthread_mutex_lock(&cnP->mutex);
+  cnP->connected = connected;
+  pthread_mutex_unlock(&cnP->mutex);
+}
+
+static bool isConnected(OpcuaConn* cnP)
+{
+  pthread_mutex_lock(&cnP->mutex);
+  bool connected = cnP->connected;
+  pthread_mutex_unlock(&cnP->mutex);
+
+  return connected;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// opNew / opQueue / opFree - a broker call for the client's thread; opQueue under mutex
+//
+static Op* opNew(OpType type, const char* endpoint)
 {
   Op* opP = (Op*) calloc(1, sizeof(Op));
 
   if (opP == NULL)
-    return;
+    return NULL;
 
-  opP->type     = type;
-  opP->endpoint = (endpoint != NULL) ? strdup(endpoint) : NULL;
-  opP->json     = json;
+  opP->type = type;
+  UA_Variant_init(&opP->value);
 
-  if (valueP != NULL)
-    opP->value = *valueP;                             // the data moves over
-  else
-    UA_Variant_init(&opP->value);
+  if ((endpoint != NULL) && ((opP->endpoint = strdup(endpoint)) == NULL))
+  {
+    free(opP);
+    return NULL;
+  }
 
-  pthread_mutex_lock(&cnP->mutex);
+  return opP;
+}
 
+static void opQueue(OpcuaConn* cnP, Op* opP)
+{
   if (cnP->opsTail == NULL)
     cnP->opsHead = opP;
   else
     cnP->opsTail->next = opP;
 
   cnP->opsTail = opP;
-
-  pthread_mutex_unlock(&cnP->mutex);
 }
 
 static void opFree(Op* opP)
@@ -619,10 +665,31 @@ static void itemsClear(OpcuaConn* cnP)
 
     free(cnP->items->endpoint);
     free(cnP->items->nodeId);
+    free(cnP->items->modelValue);
     free(cnP->items);
 
     cnP->items = nextP;
   }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// echoIs - whether a value the server reports is the one the bridge wrote last. Under mutex
+//
+// Whatever it reports, the write is over: one of the value the node had already is not reported at all, and the next time
+// the node gets that value it is the server's own change
+//
+static bool echoIs(char** lastWrittenP, const char* json)
+{
+  bool echo = (*lastWrittenP != NULL) && (json != NULL) && (strcmp(*lastWrittenP, json) == 0);
+
+  if (*lastWrittenP != NULL)
+    free(*lastWrittenP);
+  *lastWrittenP = NULL;
+
+  return echo;
 }
 
 
@@ -644,46 +711,40 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
   if ((icP == NULL) || (valueP == NULL) || (valueP->hasValue == false) || (cnP->receiveFunc == NULL))
     return;
 
-  bool first = icP->first;
-
-  icP->first = false;
-
   Buf     b      = { NULL, 0, 0, false };
   int64_t timeNs = (valueP->hasSourceTimestamp == true) ? unixNs(valueP->sourceTimestamp) : 0;
 
   if (icP->model == true)
   {
-    if (first == true)
-      return;                                         // the value the model was read with
-
     //
-    // The echo of a write-back: the server reports the value the bridge just wrote - not a sample
+    // The first one is the value the model was read with - unless it has changed since. And the echo of a write-back:
+    // the server reports the value the bridge just wrote - not a sample
     //
     Buf v = { NULL, 0, 0, false };
 
     variantJson(&v, &valueP->value);
 
+    bool same = (icP->modelValue != NULL) && (v.s != NULL) && (strcmp(icP->modelValue, v.s) == 0);
+
+    if (icP->modelValue != NULL)
+      free(icP->modelValue);
+    icP->modelValue = NULL;
+
     pthread_mutex_lock(&cnP->mutex);
 
     ModelVar* mvP  = modelVarFind(cnP, icP->nodeId);
-    bool      echo = (mvP != NULL) && (mvP->lastWritten != NULL) && (v.s != NULL) && (strcmp(mvP->lastWritten, v.s) == 0);
-
-    if (echo == true)
-    {
-      free(mvP->lastWritten);
-      mvP->lastWritten = NULL;
-    }
+    bool      echo = (same == false) && (mvP != NULL) && (echoIs(&mvP->lastWritten, v.s) == true);   // 'same': the echo is yet to come
 
     pthread_mutex_unlock(&cnP->mutex);
     free(v.s);
 
-    if (echo == true)
+    if ((same == true) || (echo == true))
       return;
 
     char iso[64] = "";
 
-    if (valueP->hasSourceTimestamp == true)
-      isoTime(valueP->sourceTimestamp, iso, sizeof(iso));
+    if ((valueP->hasSourceTimestamp == true) && (isoTime(valueP->sourceTimestamp, iso, sizeof(iso)) == false))
+      iso[0] = 0;
 
     bufStr(&b, "{\"values\":[{\"id\":");
     bufJsonString(&b, icP->nodeId, strlen(icP->nodeId));
@@ -709,13 +770,7 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
     pthread_mutex_lock(&cnP->mutex);
 
     Endpoint* eP   = endpointFind(cnP, icP->endpoint);
-    bool      echo = (eP != NULL) && (eP->lastWritten != NULL) && (b.s != NULL) && (strcmp(eP->lastWritten, b.s) == 0);
-
-    if (echo == true)
-    {
-      free(eP->lastWritten);
-      eP->lastWritten = NULL;
-    }
+    bool      echo = (eP != NULL) && (echoIs(&eP->lastWritten, b.s) == true);
 
     pthread_mutex_unlock(&cnP->mutex);
 
@@ -728,6 +783,8 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
 
   if ((b.failed == false) && (b.s != NULL))
     cnP->receiveFunc(cnP->alias, icP->endpoint, b.s, (icP->model == true) ? 0 : timeNs);
+  else
+    COR_E("opcua '%s': a value of '%s' lost - out of memory", cnP->alias, icP->nodeId);
 
   free(b.s);
 }
@@ -736,22 +793,39 @@ static void dataChange(UA_Client* clientP, UA_UInt32 subId, void* subContext, UA
 
 // -----------------------------------------------------------------------------
 //
-// monitor - a monitored item on a Variable, for an endpoint
+// monitor - a monitored item on a Variable, for an endpoint; the value the model was read with is taken over. Why not, when not
 //
-static bool monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, Endpoint* ownerP, const char* nodeId, bool model)
+static UA_StatusCode monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, Endpoint* ownerP, const char* nodeId, bool model, char* modelValue)
 {
   ItemContext* icP = (ItemContext*) calloc(1, sizeof(ItemContext));
 
-  if (icP == NULL)
-    return false;
+  if (icP != NULL)
+  {
+    icP->endpoint = strdup(ownerP->name);
+    icP->nodeId   = strdup(nodeId);
+  }
 
-  icP->ownerP   = ownerP;
-  icP->endpoint = strdup(ownerP->name);
-  icP->nodeId   = strdup(nodeId);
-  icP->model    = model;
-  icP->first    = true;
-  icP->next     = cnP->items;
-  cnP->items         = icP;
+  if ((icP == NULL) || (icP->endpoint == NULL) || (icP->nodeId == NULL))
+  {
+    COR_E("opcua '%s': no monitored item on '%s' - out of memory", cnP->alias, nodeId);
+
+    if (icP != NULL)
+    {
+      if (icP->endpoint != NULL) free(icP->endpoint);
+      if (icP->nodeId != NULL)   free(icP->nodeId);
+      free(icP);
+    }
+
+    if (modelValue != NULL)
+      free(modelValue);
+    return UA_STATUSCODE_BADOUTOFMEMORY;
+  }
+
+  icP->ownerP     = ownerP;
+  icP->model      = model;
+  icP->modelValue = modelValue;
+  icP->next       = cnP->items;
+  cnP->items      = icP;
 
   UA_MonitoredItemCreateRequest request = UA_MonitoredItemCreateRequest_default(*nodeIdP);
 
@@ -759,22 +833,27 @@ static bool monitor(OpcuaConn* cnP, const UA_NodeId* nodeIdP, Endpoint* ownerP, 
 
   UA_MonitoredItemCreateResult result = UA_Client_MonitoredItems_createDataChange(cnP->client, cnP->subscriptionId, UA_TIMESTAMPSTORETURN_BOTH,
                                                                                     request, icP, dataChange, NULL);
-  bool ok = (result.statusCode == UA_STATUSCODE_GOOD);
+  UA_StatusCode sc = result.statusCode;
 
   icP->monitoredItemId = result.monitoredItemId;
 
-  if (ok == false)
-    COR_W("opcua '%s': no monitored item on '%s' (%s)", cnP->alias, nodeId, UA_StatusCode_name(result.statusCode));
+  if (sc != UA_STATUSCODE_GOOD)
+    COR_W("opcua '%s': no monitored item on '%s' (%s)", cnP->alias, nodeId, UA_StatusCode_name(sc));
 
   UA_MonitoredItemCreateResult_clear(&result);
-  return ok;
+  return sc;
 }
+
+
+
+#define WALK_NODES_MAX  10000                         // a model larger than this is cut there, and says so
+#define WALK_DEPTH_MAX  16
 
 
 
 // -----------------------------------------------------------------------------
 //
-// browseAll - every reference of a node, forward; the caller clears
+// browseAll - every reference of a node, forward; the caller clears. false: the server did not answer, nothing to clear
 //
 static bool browseAll(OpcuaConn* cnP, const UA_NodeId* nodeIdP, UA_BrowseResult* resultP)
 {
@@ -924,7 +1003,7 @@ static void nameCacheClear(OpcuaConn* cnP)
 // unitCode - a Variable's EngineeringUnits as a UN/CEFACT common code ("BAR", "CEL"); false when it has none
 //
 // OPC UA encodes the common code in EUInformation.unitId: up to three characters, one per byte (Part 8,
-// 5.6.3).
+// 5.6.3). A unitId that is no such code - a vendor's own numbering - is no unit here.
 //
 static bool unitCode(OpcuaConn* cnP, const UA_BrowseResult* refsP, char* code)
 {
@@ -955,12 +1034,17 @@ static bool unitCode(OpcuaConn* cnP, const UA_BrowseResult* refsP, char* code)
     if (id <= 0)
       return false;
 
-    for (int shift = 16; shift >= 0; shift -= 8)
+    for (int shift = 24; shift >= 0; shift -= 8)
     {
       char c = (char) ((id >> shift) & 0xFF);
 
-      if (c != 0)
-        code[n++] = c;
+      if ((c == 0) && (n == 0))
+        continue;
+
+      if ((n == 3) || (((c < '0') || (c > '9')) && ((c < 'A') || (c > 'Z'))))
+        return false;
+
+      code[n++] = c;
     }
 
     code[n] = 0;
@@ -986,16 +1070,15 @@ typedef struct Walk
   UA_NodeId*   variableV;                             // the Variables of the model - monitored once it is handed over
   const UA_DataType** typeV;                          // writeBack: each one's DataType (NULL: not one a value converts to)
   bool*        writableV;                             // writeBack: and whether it may be written
+  char**       valueV;                                // each one's value in the model, as JSON (NULL: not kept - an inventory)
   int          variables;
   int          variablesMax;
   int          nodes;
+  bool         failed;                                // the server did not answer, or no memory: what there is of the model is not all of it
   bool         inventory;                             // for a mapping tool: a Variable's dataType and writable, and no deeper than maxDepth
   bool         writeBack;                             // an AssetChannel that writes back: a Variable's DataType and AccessLevel read
   int          maxDepth;
 } Walk;
-
-#define WALK_NODES_MAX  10000                         // a model larger than this is cut there, and says so
-#define WALK_DEPTH_MAX  16
 
 static bool walkVisited(Walk* wP, const UA_NodeId* idP)
 {
@@ -1011,7 +1094,10 @@ static bool walkVisited(Walk* wP, const UA_NodeId* idP)
     UA_NodeId* v   = (UA_NodeId*) realloc(wP->visitedV, max * sizeof(UA_NodeId));
 
     if (v == NULL)
-      return true;                                    // out of memory: as if seen - the walk ends sooner
+    {
+      wP->failed = true;
+      return true;
+    }
 
     wP->visitedV   = v;
     wP->visitedMax = max;
@@ -1021,36 +1107,35 @@ static bool walkVisited(Walk* wP, const UA_NodeId* idP)
   return false;
 }
 
-static void walkVariable(Walk* wP, const UA_NodeId* idP, const UA_DataType* typeP, bool writable)
+static void walkVariable(Walk* wP, const UA_NodeId* idP, const UA_DataType* typeP, bool writable, char* value)
 {
   if (wP->variables == wP->variablesMax)
   {
     int                 max = (wP->variablesMax == 0) ? 64 : wP->variablesMax * 2;
     UA_NodeId*          v   = (UA_NodeId*) realloc(wP->variableV, max * sizeof(UA_NodeId));
+    const UA_DataType** t   = (v != NULL) ? (const UA_DataType**) realloc(wP->typeV, max * sizeof(UA_DataType*)) : NULL;
+    bool*               w   = (t != NULL) ? (bool*) realloc(wP->writableV, max * sizeof(bool)) : NULL;
+    char**              j   = (w != NULL) ? (char**) realloc(wP->valueV, max * sizeof(char*)) : NULL;
 
-    if (v == NULL)
+    if (v != NULL) wP->variableV = v;
+    if (t != NULL) wP->typeV     = t;
+    if (w != NULL) wP->writableV = w;
+
+    if (j == NULL)
+    {
+      wP->failed = true;
+      if (value != NULL)
+        free(value);
       return;
+    }
 
-    wP->variableV = v;
-
-    const UA_DataType** t = (const UA_DataType**) realloc(wP->typeV, max * sizeof(UA_DataType*));
-
-    if (t == NULL)
-      return;
-
-    wP->typeV = t;
-
-    bool* w = (bool*) realloc(wP->writableV, max * sizeof(bool));
-
-    if (w == NULL)
-      return;
-
-    wP->writableV    = w;
+    wP->valueV       = j;
     wP->variablesMax = max;
   }
 
   wP->typeV[wP->variables]     = typeP;
   wP->writableV[wP->variables] = writable;
+  wP->valueV[wP->variables]    = value;
   UA_NodeId_copy(idP, &wP->variableV[wP->variables++]);
 }
 
@@ -1060,12 +1145,17 @@ static void walkFree(Walk* wP)
     UA_NodeId_clear(&wP->visitedV[ix]);
 
   for (int ix = 0; ix < wP->variables; ix++)
+  {
     UA_NodeId_clear(&wP->variableV[ix]);
+    if (wP->valueV[ix] != NULL)
+      free(wP->valueV[ix]);
+  }
 
   free(wP->visitedV);
   free(wP->variableV);
   free(wP->typeV);
   free(wP->writableV);
+  free(wP->valueV);
   free(wP->b.s);
 }
 
@@ -1221,15 +1311,19 @@ static void walkMethod(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const cha
   UA_Variant inArgs;
   UA_Variant outArgs;
 
-  methodArguments(cnP, idP, "InputArguments",  &inArgs);   // not there: a method without input (an empty variant)
-  methodArguments(cnP, idP, "OutputArguments", &outArgs);
+  if ((methodArguments(cnP, idP, "InputArguments", &inArgs) == false) || (methodArguments(cnP, idP, "OutputArguments", &outArgs) == false))
+  {
+    wP->failed = true;
+    UA_Variant_clear(&inArgs);
+    return;
+  }
 
   bool  callable   = bufArguments(bP, "input", &inArgs);
   char* objectText = (objectIdP != NULL) ? nodeIdText(objectIdP) : NULL;
 
   bufArguments(bP, "output", &outArgs);
 
-  if ((callable == true) && (objectText != NULL) && (idText != NULL))
+  if ((callable == true) && (objectText != NULL))
   {
     bufStr(bP, ",\"endpoint\":\"opcua://");
     bufStr(bP, cnP->urlPrefix);                       // a Bridge other than the plugin's own: its name
@@ -1261,6 +1355,12 @@ static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_No
 
   char* idText = nodeIdText(idP);
 
+  if (idText == NULL)
+  {
+    wP->failed = true;
+    return;
+  }
+
   //
   // The kind: an Object (a "folder" when its type is FolderType), a Variable, a Method
   //
@@ -1277,12 +1377,8 @@ static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_No
   bufStr(bP, "{\"node\":");
   bufJsonString(bP, kind, strlen(kind));
 
-  if (idText != NULL)
-  {
-    bufStr(bP, ",\"id\":");
-    bufJsonString(bP, idText, strlen(idText));
-  }
-
+  bufStr(bP, ",\"id\":");
+  bufJsonString(bP, idText, strlen(idText));
   bufStr(bP, ",\"name\":");
   bufUaString(bP, &nameP->name);
 
@@ -1307,6 +1403,9 @@ static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_No
 
   UA_BrowseResult refs;
   bool            browsed = (nodeClass != UA_NODECLASS_METHOD) && (browseAll(cnP, idP, &refs) == true);
+
+  if ((browsed == false) && (nodeClass != UA_NODECLASS_METHOD))
+    wP->failed = true;                                // the server did not answer: not a node with nothing in it
 
   //
   // Its meaning: HasDictionaryEntry -> semanticIds
@@ -1410,15 +1509,20 @@ static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_No
 
     bufStr(bP, ",\"value\":");
 
+    size_t valueAt = bP->len;
+    char*  value   = NULL;
+
     if ((response.responseHeader.serviceResult == UA_STATUSCODE_GOOD) && (response.resultsSize >= 1) && (response.results[0].hasValue == true))
     {
       variantJson(bP, &response.results[0].value);
 
-      if (response.results[0].hasSourceTimestamp == true)
-      {
-        char iso[64];
+      if ((wP->inventory == false) && (bP->failed == false) && ((value = (char*) malloc(bP->len - valueAt + 1)) != NULL))
+        memcpy(value, &bP->s[valueAt], bP->len - valueAt + 1);
 
-        isoTime(response.results[0].sourceTimestamp, iso, sizeof(iso));
+      char iso[64];
+
+      if ((response.results[0].hasSourceTimestamp == true) && (isoTime(response.results[0].sourceTimestamp, iso, sizeof(iso)) == true))
+      {
         bufStr(bP, ",\"sourceTime\":");
         bufJsonString(bP, iso, strlen(iso));
       }
@@ -1436,7 +1540,7 @@ static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_No
       bufJsonString(bP, code, strlen(code));
     }
 
-    walkVariable(wP, idP, typeP, writable);
+    walkVariable(wP, idP, typeP, writable, value);
   }
   else if (nodeClass == UA_NODECLASS_METHOD)
     walkMethod(cnP, wP, idP, idText, parentIdP);
@@ -1471,7 +1575,7 @@ static void walkNode(OpcuaConn* cnP, Walk* wP, const UA_NodeId* idP, const UA_No
 
       if ((isChildReference(&rP->referenceTypeId) == true) && (modelClass == true))
       {
-        if ((depth >= WALK_DEPTH_MAX) || (wP->nodes >= WALK_NODES_MAX) || (walkVisited(wP, &rP->nodeId.nodeId) == true))
+        if ((depth >= WALK_DEPTH_MAX) || (wP->nodes >= WALK_NODES_MAX) || (wP->failed == true) || (cnP->stopping == true) || (walkVisited(wP, &rP->nodeId.nodeId) == true))
           continue;
 
         bufStr(bP, firstChild ? ",\"children\":[" : ",");
@@ -1541,7 +1645,7 @@ static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
   //
   UA_BrowseResult refs;
 
-  if (browseAll(cnP, &eP->nodeId, &refs) == true)
+  if (browseAll(cnP, &eP->nodeId, &refs) == true)     // when it fails, the walk's fails too
   {
     for (size_t ix = 0; ix < refs.referencesSize; ix++)
     {
@@ -1577,7 +1681,7 @@ static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
   if (w.nodes >= WALK_NODES_MAX)
     COR_W("opcua '%s': the model under '%s' is larger than %d nodes - cut there", cnP->alias, eP->name, WALK_NODES_MAX);
 
-  if ((w.b.failed == true) || (w.b.s == NULL))
+  if ((w.b.failed == true) || (w.failed == true))
   {
     walkFree(&w);
     return false;
@@ -1633,13 +1737,32 @@ static bool modelSetup(OpcuaConn* cnP, Endpoint* eP)
 
     if (idText != NULL)
     {
-      monitor(cnP, &w.variableV[ix], eP, idText, true);
+      monitor(cnP, &w.variableV[ix], eP, idText, true, w.valueV[ix]);
+      w.valueV[ix] = NULL;
       free(idText);
     }
   }
 
   walkFree(&w);
   return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// endpointRefused - an endpoint that is not carried on this connection, and why; 'refused': it never can be, as the server is
+//
+static void endpointRefused(OpcuaConn* cnP, Endpoint* eP, bool refused, const char* reason)
+{
+  COR_W("opcua '%s': %s", cnP->alias, reason);
+
+  pthread_mutex_lock(&cnP->mutex);
+  eP->refused = refused;
+  pthread_mutex_unlock(&cnP->mutex);
+
+  if (cnP->statusFunc != NULL)
+    cnP->statusFunc(cnP->alias, eP->name, false, reason);
 }
 
 
@@ -1654,14 +1777,20 @@ static void endpointSetup(OpcuaConn* cnP, Endpoint* eP)
   UA_StatusCode sc       = UA_Client_readNodeClassAttribute(cnP->client, eP->nodeId, &nodeClass);
   char          reason[256];
 
-  if (sc != UA_STATUSCODE_GOOD)
+  //
+  // No such node only when the server says so - any other failure is the server not answering, and the node may well be there
+  //
+  if ((sc == UA_STATUSCODE_BADNODEIDUNKNOWN) || (sc == UA_STATUSCODE_BADNODEIDINVALID))
   {
     snprintf(reason, sizeof(reason), "the OPC UA server has no node '%s' (%s)", eP->name, UA_StatusCode_name(sc));
-    COR_W("opcua '%s': %s", cnP->alias, reason);
-    eP->refused = true;
+    endpointRefused(cnP, eP, true, reason);
+    return;
+  }
 
-    if (cnP->statusFunc != NULL)
-      cnP->statusFunc(cnP->alias, eP->name, false, reason);
+  if (sc != UA_STATUSCODE_GOOD)
+  {
+    snprintf(reason, sizeof(reason), "the OPC UA server did not answer the read of '%s' (%s)", eP->name, UA_StatusCode_name(sc));
+    endpointRefused(cnP, eP, false, reason);
     return;
   }
 
@@ -1679,8 +1808,14 @@ static void endpointSetup(OpcuaConn* cnP, Endpoint* eP)
 
     UA_NodeId_clear(&dataTypeId);
 
-    if (monitor(cnP, &eP->nodeId, eP, eP->name, false) == false)
+    sc = monitor(cnP, &eP->nodeId, eP, eP->name, false, NULL);
+
+    if (sc != UA_STATUSCODE_GOOD)
+    {
+      snprintf(reason, sizeof(reason), "the OPC UA server does not monitor '%s' (%s)", eP->name, UA_StatusCode_name(sc));
+      endpointRefused(cnP, eP, false, reason);
       return;
+    }
   }
   else if (nodeClass == UA_NODECLASS_OBJECT)
   {
@@ -1690,18 +1825,15 @@ static void endpointSetup(OpcuaConn* cnP, Endpoint* eP)
 
     if (modelSetup(cnP, eP) == false)
     {
-      COR_W("opcua '%s': the model under '%s' could not be read", cnP->alias, eP->name);
+      snprintf(reason, sizeof(reason), "the model under '%s' could not be read", eP->name);
+      endpointRefused(cnP, eP, false, reason);
       return;
     }
   }
   else
   {
     snprintf(reason, sizeof(reason), "'%s' is neither a Variable (a value) nor an Object (a model)", eP->name);
-    COR_W("opcua '%s': %s", cnP->alias, reason);
-    eP->refused = true;
-
-    if (cnP->statusFunc != NULL)
-      cnP->statusFunc(cnP->alias, eP->name, false, reason);
+    endpointRefused(cnP, eP, true, reason);
     return;
   }
 
@@ -1814,7 +1946,9 @@ static void inventoryRun(OpcuaConn* cnP, InventoryReq* reqP)
   walkVisited(&w, &from);
   walkNode(cnP, &w, &from, NULL, nodeClass, &name, &typeDef, 0);
 
-  if ((w.b.failed == false) && (w.b.s != NULL))
+  if (w.failed == true)
+    snprintf(reqP->err, sizeof(reqP->err), "the OPC UA server did not answer the browse of '%s'", (reqP->from != NULL) ? reqP->from : "Objects");
+  else if (w.b.failed == false)
   {
     reqP->json = w.b.s;
     w.b.s      = NULL;
@@ -2059,16 +2193,47 @@ static void opsRun(OpcuaConn* cnP)
 
 // -----------------------------------------------------------------------------
 //
+// unreachable - no connection, and why: each endpoint dormant with the reason. Said once, not on every retry - to an endpoint
+// added since the last one too
+//
+// The broker is called with no lock of ours held: a broker thread may be inside opcuaTransportSend, waiting for it
+//
+static void unreachable(OpcuaConn* cnP, const char* reason)
+{
+  bool news = (strcmp(reason, cnP->unreachableReason) != 0);
+
+  if (news == true)
+  {
+    pthread_mutex_lock(&cnP->mutex);                  // read by a broker thread too (notConnected)
+    snprintf(cnP->unreachableReason, sizeof(cnP->unreachableReason), "%s", reason);
+    pthread_mutex_unlock(&cnP->mutex);
+    COR_W("opcua '%s': %s", cnP->alias, reason);
+  }
+
+  for (Endpoint* eP = endpointNext(cnP, NULL); eP != NULL; eP = endpointNext(cnP, eP))
+  {
+    if ((news == false) && (eP->unreachableTold == true))
+      continue;
+
+    eP->unreachableTold = true;
+    if (cnP->statusFunc != NULL)
+      cnP->statusFunc(cnP->alias, eP->name, false, reason);
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // connect - connect, subscribe, and set every endpoint up again; false: the server cannot be reached
 //
 static bool connect(OpcuaConn* cnP)
 {
   UA_StatusCode sc = UA_Client_connect(cnP->client, cnP->serverUrl);
+  char          reason[256];
 
   if (sc != UA_STATUSCODE_GOOD)
   {
-    char reason[256];
-
     //
     // Not there, or there and saying no - a wrong password or an untrusted certificate is not a network
     // problem, and the reason must not send anyone looking for one
@@ -2084,35 +2249,9 @@ static bool connect(OpcuaConn* cnP)
     else
       snprintf(reason, sizeof(reason), "the OPC UA server %s refused the connection (%s)", cnP->serverUrl, UA_StatusCode_name(sc));
 
-    if (strcmp(reason, cnP->unreachableReason) != 0)       // said once, not on every retry
-    {
-      pthread_mutex_lock(&cnP->mutex);                     // read by a broker thread too (notConnected)
-      snprintf(cnP->unreachableReason, sizeof(cnP->unreachableReason), "%s", reason);
-      pthread_mutex_unlock(&cnP->mutex);
-      COR_W("opcua '%s': %s", cnP->alias, reason);
-
-      //
-      // Each endpoint dormant, with the reason - the broker is called with no lock of ours held: a broker
-      // thread may be inside opcuaTransportSend, waiting for it
-      //
-      char** names = endpointNames(cnP);
-
-      for (int ix = 0; (names != NULL) && (names[ix] != NULL); ix++)
-      {
-        if (cnP->statusFunc != NULL)
-          cnP->statusFunc(cnP->alias, names[ix], false, reason);
-        free(names[ix]);
-      }
-
-      free(names);
-    }
-
+    unreachable(cnP, reason);
     return false;
   }
-
-  pthread_mutex_lock(&cnP->mutex);
-  cnP->unreachableReason[0] = 0;
-  pthread_mutex_unlock(&cnP->mutex);
 
   UA_CreateSubscriptionRequest request = UA_CreateSubscriptionRequest_default();
 
@@ -2122,13 +2261,18 @@ static bool connect(OpcuaConn* cnP)
 
   if (response.responseHeader.serviceResult != UA_STATUSCODE_GOOD)
   {
-    COR_W("opcua '%s': no subscription on %s (%s)", cnP->alias, cnP->serverUrl, UA_StatusCode_name(response.responseHeader.serviceResult));
+    snprintf(reason, sizeof(reason), "the OPC UA server %s gives no subscription (%s)", cnP->serverUrl, UA_StatusCode_name(response.responseHeader.serviceResult));
     UA_Client_disconnect(cnP->client);
+    unreachable(cnP, reason);
     return false;
   }
 
+  pthread_mutex_lock(&cnP->mutex);
+  cnP->unreachableReason[0] = 0;
+  pthread_mutex_unlock(&cnP->mutex);
+
   cnP->subscriptionId = response.subscriptionId;
-  cnP->connected      = true;
+  connectedSet(cnP, true);
   COR_V("opcua '%s': connected to %s", cnP->alias, cnP->serverUrl);
 
   //
@@ -2142,21 +2286,9 @@ static bool connect(OpcuaConn* cnP)
   }
   pthread_mutex_unlock(&cnP->mutex);
 
-  char** names = endpointNames(cnP);
+  for (Endpoint* eP = endpointNext(cnP, NULL); (eP != NULL) && (cnP->stopping == false); eP = endpointNext(cnP, eP))
+    endpointSetup(cnP, eP);
 
-  for (int ix = 0; (names != NULL) && (names[ix] != NULL); ix++)
-  {
-    pthread_mutex_lock(&cnP->mutex);
-    Endpoint* eP = endpointFind(cnP, names[ix]);
-    pthread_mutex_unlock(&cnP->mutex);
-
-    if (eP != NULL)
-      endpointSetup(cnP, eP);
-
-    free(names[ix]);
-  }
-
-  free(names);
   return true;
 }
 
@@ -2168,7 +2300,7 @@ static bool connect(OpcuaConn* cnP)
 //
 static void disconnected(OpcuaConn* cnP)
 {
-  cnP->connected      = false;
+  connectedSet(cnP, false);
   cnP->subscriptionId = 0;
   itemsClear(cnP);
   nameCacheClear(cnP);
@@ -2279,7 +2411,11 @@ static void connFree(OpcuaConn* cnP)
     if (cnP->opsHead->type == OpCall)
       callFailed(cnP, cnP->opsHead, "the Bridge was changed or deleted before the method was called");
     else
+    {
+      if (cnP->opsHead->type == OpInventory)
+        inventoryDone(cnP, cnP->opsHead->invP);       // its asker gave up on it: it is freed here
       opFree(cnP->opsHead);
+    }
 
     cnP->opsHead = nextP;
   }
@@ -2423,15 +2559,18 @@ int opcuaTransportEndpointAdd(OpcuaConn* cnP, const char* endpoint, BridgeDirect
     return BRIDGE_BAD_INPUT;
   }
 
-  Endpoint* eP = (Endpoint*) calloc(1, sizeof(Endpoint));
+  Endpoint* eP  = (Endpoint*) calloc(1, sizeof(Endpoint));
+  Op*       opP = opNew(OpAdd, endpoint);
 
-  if (eP == NULL)
+  if ((eP == NULL) || (opP == NULL) || ((eP->name = strdup(endpoint)) == NULL))
   {
+    if (eP != NULL)  free(eP);
+    if (opP != NULL) opFree(opP);
     UA_NodeId_clear(&nodeId);
+    *whyP = "out of memory";
     return BRIDGE_ERR;
   }
 
-  eP->name      = strdup(endpoint);
   eP->nodeId    = nodeId;
   eP->direction = direction;
 
@@ -2443,16 +2582,16 @@ int opcuaTransportEndpointAdd(OpcuaConn* cnP, const char* endpoint, BridgeDirect
     free(eP->name);
     UA_NodeId_clear(&eP->nodeId);
     free(eP);
+    opFree(opP);
     *whyP = "the endpoint is carried already";
     return BRIDGE_BAD_INPUT;
   }
 
   eP->next  = cnP->endpoints;
   cnP->endpoints = eP;
+  opQueue(cnP, opP);
 
   pthread_mutex_unlock(&cnP->mutex);
-
-  opPush(cnP, OpAdd, endpoint, NULL, NULL);
   return BRIDGE_OK;
 }
 
@@ -2466,13 +2605,10 @@ int opcuaTransportEndpointAdd(OpcuaConn* cnP, const char* endpoint, BridgeDirect
 //
 int opcuaTransportEndpointDel(OpcuaConn* cnP, const char* endpoint)
 {
-  Op* opP = (Op*) calloc(1, sizeof(Op));
+  Op* opP = opNew(OpDel, NULL);
 
   if (opP == NULL)
     return BRIDGE_ERR;
-
-  opP->type = OpDel;
-  UA_Variant_init(&opP->value);
 
   pthread_mutex_lock(&cnP->mutex);
 
@@ -2488,12 +2624,7 @@ int opcuaTransportEndpointDel(OpcuaConn* cnP, const char* endpoint)
   eP->deleted    = true;
   opP->endpointP = eP;
 
-  if (cnP->opsTail == NULL)
-    cnP->opsHead = opP;
-  else
-    cnP->opsTail->next = opP;
-
-  cnP->opsTail = opP;
+  opQueue(cnP, opP);
 
   pthread_mutex_unlock(&cnP->mutex);
   return BRIDGE_OK;
@@ -2529,6 +2660,7 @@ static void endpointDrop(OpcuaConn* cnP, Endpoint* eP)
     *prevPP = icP->next;
     free(icP->endpoint);
     free(icP->nodeId);
+    free(icP->modelValue);
     free(icP);
   }
 
@@ -2557,6 +2689,80 @@ static void endpointDrop(OpcuaConn* cnP, Endpoint* eP)
 
 // -----------------------------------------------------------------------------
 //
+// integerOf - a JSON number (up to endP; 'd' as a double) as an integer from min to max: *iP, and *nP for one that is not
+// negative; false: it is none. Its digits are read as an integer: a double has not all of an Int64's
+//
+static bool integerOf(const char* json, const char* endP, double d, int64_t min, uint64_t max, int64_t* iP, uint64_t* nP)
+{
+  bool        negative = (json[0] == '-');
+  const char* digits   = (negative == true) ? &json[1] : json;
+  uint64_t    n;
+
+  if (&digits[strspn(digits, "0123456789")] == endP)
+  {
+    errno = 0;
+    n     = strtoull(digits, NULL, 10);
+    if (errno != 0)
+      return false;
+  }
+  else                                                // 7.0, 2e3
+  {
+    d = fabs(d);
+
+    if (d >= 18446744073709551616.0)
+      return false;
+
+    n = (uint64_t) d;
+    if ((double) n != d)
+      return false;
+  }
+
+  if (n > ((negative == true) ? (uint64_t) 0 - (uint64_t) min : max))
+    return false;
+
+  *nP = n;
+  *iP = (negative == true) ? (int64_t) (0 - n) : (int64_t) n;
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// stringToVariant - a JSON string as a String
+//
+static bool stringToVariant(const char* json, UA_Variant* vP)
+{
+  CorAlloc ka;
+  CorJson  cj;
+  char     kaBuf[1024];
+  char*    copy = strdup(json);                       // the parse writes into its text
+
+  if (copy == NULL)
+    return false;
+
+  corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 1024, NULL, "opcua string");
+  corJsonCreate(&cj, &ka);
+
+  CorNode* stringP = corJsonParse(&cj, copy);
+  bool     ok      = false;
+
+  if ((stringP != NULL) && (stringP->type == CorString))
+  {
+    UA_String s = UA_STRING(stringP->value.s);
+
+    ok = (UA_Variant_setScalarCopy(vP, &s, &UA_TYPES[UA_TYPES_STRING]) == UA_STATUSCODE_GOOD);
+  }
+
+  corAllocBufferReset(&ka, false);
+  free(copy);
+  return ok;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // jsonToVariant - a published value, as the node's DataType; false: it does not fit
 //
 static bool jsonToVariant(const char* json, const UA_DataType* typeP, UA_Variant* vP)
@@ -2579,46 +2785,38 @@ static bool jsonToVariant(const char* json, const UA_DataType* typeP, UA_Variant
   }
 
   if (typeP == &UA_TYPES[UA_TYPES_STRING])
-  {
-    size_t len = strlen(json);
-
-    if ((len < 2) || (json[0] != '"') || (json[len - 1] != '"') || (memchr(json + 1, '\\', len - 2) != NULL))
-      return false;                                   // a plain JSON string - escapes are not decoded here
-
-    UA_String s = { len - 2, (UA_Byte*) (json + 1) };
-
-    return UA_Variant_setScalarCopy(vP, &s, typeP) == UA_STATUSCODE_GOOD;
-  }
+    return stringToVariant(json, vP);
 
   char*  endP;
-  double d = strtod(json, &endP);
+  double d    = strtod(json, &endP);
+  char*  restP = endP;
 
-  while ((*endP == ' ') || (*endP == '\n'))
-    endP++;
+  while ((*restP == ' ') || (*restP == '\t') || (*restP == '\n'))
+    restP++;
 
-  if ((endP == json) || (*endP != 0) || (isfinite(d) == 0))
+  if ((endP == json) || (*restP != 0) || (isfinite(d) == 0))
     return false;
 
   //
   // A number: as the node's numeric type - an integer type takes an integral value within its range
   //
   union { UA_SByte sb; UA_Byte b; UA_Int16 i16; UA_UInt16 u16; UA_Int32 i32; UA_UInt32 u32; UA_Int64 i64; UA_UInt64 u64; UA_Float f; UA_Double d; } u;
-
-  bool integral = (d == (double) (long long) d);
+  int64_t  i = 0;
+  uint64_t n = 0;
 
   switch (typeP->typeKind)
   {
-  case UA_DATATYPEKIND_DOUBLE:  u.d   = d;                                                            break;
-  case UA_DATATYPEKIND_FLOAT:   u.f   = (UA_Float) d;                                                 break;
-  case UA_DATATYPEKIND_SBYTE:   if (!integral || d < -128 || d > 127)               return false; u.sb  = (UA_SByte) d;  break;
-  case UA_DATATYPEKIND_BYTE:    if (!integral || d < 0 || d > 255)                  return false; u.b   = (UA_Byte) d;   break;
-  case UA_DATATYPEKIND_INT16:   if (!integral || d < -32768 || d > 32767)           return false; u.i16 = (UA_Int16) d;  break;
-  case UA_DATATYPEKIND_UINT16:  if (!integral || d < 0 || d > 65535)                return false; u.u16 = (UA_UInt16) d; break;
-  case UA_DATATYPEKIND_INT32:   if (!integral || d < -2147483648.0 || d > 2147483647.0) return false; u.i32 = (UA_Int32) d; break;
-  case UA_DATATYPEKIND_UINT32:  if (!integral || d < 0 || d > 4294967295.0)         return false; u.u32 = (UA_UInt32) d; break;
-  case UA_DATATYPEKIND_INT64:   if (!integral)                                      return false; u.i64 = (UA_Int64) d;  break;
-  case UA_DATATYPEKIND_UINT64:  if (!integral || d < 0)                             return false; u.u64 = (UA_UInt64) d; break;
-  default:                                                                          return false;
+  case UA_DATATYPEKIND_DOUBLE:  u.d   = d;                                                                        break;
+  case UA_DATATYPEKIND_FLOAT:   u.f   = (UA_Float) d;  if (isfinite(u.f) == 0)                      return false; break;
+  case UA_DATATYPEKIND_SBYTE:   if (integerOf(json, endP, d, INT8_MIN,  INT8_MAX,   &i, &n) == false) return false; u.sb  = (UA_SByte) i;  break;
+  case UA_DATATYPEKIND_BYTE:    if (integerOf(json, endP, d, 0,         UINT8_MAX,  &i, &n) == false) return false; u.b   = (UA_Byte) n;   break;
+  case UA_DATATYPEKIND_INT16:   if (integerOf(json, endP, d, INT16_MIN, INT16_MAX,  &i, &n) == false) return false; u.i16 = (UA_Int16) i;  break;
+  case UA_DATATYPEKIND_UINT16:  if (integerOf(json, endP, d, 0,         UINT16_MAX, &i, &n) == false) return false; u.u16 = (UA_UInt16) n; break;
+  case UA_DATATYPEKIND_INT32:   if (integerOf(json, endP, d, INT32_MIN, INT32_MAX,  &i, &n) == false) return false; u.i32 = (UA_Int32) i;  break;
+  case UA_DATATYPEKIND_UINT32:  if (integerOf(json, endP, d, 0,         UINT32_MAX, &i, &n) == false) return false; u.u32 = (UA_UInt32) n; break;
+  case UA_DATATYPEKIND_INT64:   if (integerOf(json, endP, d, INT64_MIN, INT64_MAX,  &i, &n) == false) return false; u.i64 = (UA_Int64) i;  break;
+  case UA_DATATYPEKIND_UINT64:  if (integerOf(json, endP, d, 0,         UINT64_MAX, &i, &n) == false) return false; u.u64 = (UA_UInt64) n; break;
+  default:                                                                                          return false;
   }
 
   return UA_Variant_setScalarCopy(vP, &u, typeP) == UA_STATUSCODE_GOOD;
@@ -2652,7 +2850,7 @@ static void callFailed(OpcuaConn* cnP, Op* opP, const char* fmt, ...)
 // -----------------------------------------------------------------------------
 //
 // methodArguments - a method's InputArguments or OutputArguments property, read: its Arguments (the caller
-// clears *vP); false: the property is not there - a method without such arguments
+// clears *vP) - empty when the property is not there: a method without such arguments. false: the server did not answer
 //
 static bool methodArguments(OpcuaConn* cnP, const UA_NodeId* methodIdP, const char* which, UA_Variant* vP)
 {
@@ -2663,9 +2861,9 @@ static bool methodArguments(OpcuaConn* cnP, const UA_NodeId* methodIdP, const ch
   if (browseAll(cnP, methodIdP, &refs) == false)
     return false;
 
-  bool found = false;
+  bool ok = true;
 
-  for (size_t ix = 0; (ix < refs.referencesSize) && (found == false); ix++)
+  for (size_t ix = 0; (ix < refs.referencesSize) && (ok == true) && (vP->type == NULL); ix++)
   {
     const UA_ReferenceDescription* rP = &refs.references[ix];
 
@@ -2676,28 +2874,39 @@ static bool methodArguments(OpcuaConn* cnP, const UA_NodeId* methodIdP, const ch
     if ((rP->browseName.name.length != strlen(which)) || (memcmp(rP->browseName.name.data, which, rP->browseName.name.length) != 0))
       continue;
 
-    found = (UA_Client_readValueAttribute(cnP->client, rP->nodeId.nodeId, vP) == UA_STATUSCODE_GOOD) &&
-            ((vP->type == &UA_TYPES[UA_TYPES_ARGUMENT]) || (UA_Variant_isEmpty(vP) == true));
+    ok = (UA_Client_readValueAttribute(cnP->client, rP->nodeId.nodeId, vP) == UA_STATUSCODE_GOOD) &&
+         ((vP->type == &UA_TYPES[UA_TYPES_ARGUMENT]) || (UA_Variant_isEmpty(vP) == true));
 
-    if (found == false)
+    if (ok == false)
       UA_Variant_clear(vP);
   }
 
   UA_BrowseResult_clear(&refs);
-  return found;
+  return ok;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// scalarText - one JSON value, rendered alone (not its name, not its siblings); false: not a scalar, or too long
+// scalarToVariant - one JSON value of a call's input, as the argument's DataType; false: it does not fit
 //
-static bool scalarText(CorNode* valueP, char* text, int size)
+static bool scalarToVariant(CorNode* valueP, const UA_DataType* typeP, UA_Variant* vP)
 {
+  if (valueP->type == CorString)
+  {
+    UA_String s = UA_STRING(valueP->value.s);
+
+    return (typeP == &UA_TYPES[UA_TYPES_STRING]) && (UA_Variant_setScalarCopy(vP, &s, typeP) == UA_STATUSCODE_GOOD);
+  }
+
   if ((valueP->type == CorArray) || (valueP->type == CorObject))
     return false;
 
+  //
+  // Rendered alone - not its name, not its siblings
+  //
+  char     text[512];
   CorNode* nextP = valueP->next;
   char*    name  = valueP->name;
   bool     fits;
@@ -2705,7 +2914,7 @@ static bool scalarText(CorNode* valueP, char* text, int size)
   valueP->next = NULL;
   valueP->name = NULL;
 
-  fits = (corJsonFastRenderSize(valueP) < size);
+  fits = (corJsonFastRenderSize(valueP) < (int) sizeof(text));
 
   if (fits == true)
     corJsonFastRender(valueP, text);
@@ -2713,7 +2922,7 @@ static bool scalarText(CorNode* valueP, char* text, int size)
   valueP->next = nextP;
   valueP->name = name;
 
-  return fits;
+  return (fits == true) && (jsonToVariant(text, typeP, vP) == true);
 }
 
 
@@ -2727,14 +2936,13 @@ static const char* argumentValue(CorNode* valueP, const UA_Argument* argP, UA_Va
 {
   static __thread char why[256];
   const UA_DataType*   typeP = UA_findDataType(&argP->dataType);
-  char                 text[1024];
 
   if (typeP == NULL)
     return "a DataType this bridge does not convert to";
 
   if (argumentIsArray(argP) == false)
   {
-    if ((scalarText(valueP, text, sizeof(text)) == false) || (jsonToVariant(text, typeP, vP) == false))
+    if (scalarToVariant(valueP, typeP, vP) == false)
     {
       snprintf(why, sizeof(why), "not a %s", typeP->typeName);
       return why;
@@ -2767,7 +2975,7 @@ static const char* argumentValue(CorNode* valueP, const UA_Argument* argP, UA_Va
 
     UA_Variant_init(&item);
 
-    if ((scalarText(itemP, text, sizeof(text)) == false) || (jsonToVariant(text, typeP, &item) == false))
+    if (scalarToVariant(itemP, typeP, &item) == false)
     {
       UA_Array_delete(array, n, typeP);
       snprintf(why, sizeof(why), "item %zu is not a %s", ix, typeP->typeName);
@@ -2916,7 +3124,9 @@ static const char* callInput(const char* json, const UA_Argument* argV, size_t a
   if (copy != NULL)
     inputP = corJsonParse(&cj, copy);
 
-  if ((json != NULL) && (inputP == NULL))
+  if ((json != NULL) && (copy == NULL))
+    why = "out of memory";
+  else if ((json != NULL) && (inputP == NULL))
     why = "the input is not JSON";
   else if ((inputP != NULL) && (inputP->type != CorObject) && (inputP->type != CorNull))
     why = "the input is not an object - a member per input argument";
@@ -2989,8 +3199,12 @@ static void callRun(OpcuaConn* cnP, Op* opP)
   UA_Variant inArgs;
   UA_Variant outArgs;
 
-  methodArguments(cnP, &opP->methodId, "InputArguments",  &inArgs);    // not there: a method without input
-  methodArguments(cnP, &opP->methodId, "OutputArguments", &outArgs);
+  if ((methodArguments(cnP, &opP->methodId, "InputArguments", &inArgs) == false) || (methodArguments(cnP, &opP->methodId, "OutputArguments", &outArgs) == false))
+  {
+    UA_Variant_clear(&inArgs);
+    callFailed(cnP, opP, "the method's arguments could not be read");
+    return;
+  }
 
   const UA_Argument* argV   = (const UA_Argument*) inArgs.data;
   size_t             argN   = (inArgs.type == &UA_TYPES[UA_TYPES_ARGUMENT]) ? inArgs.arrayLength : 0;
@@ -3053,7 +3267,7 @@ static bool nodeIdDecode(const char* from, size_t len, UA_NodeId* idP)
       char* endP;
       long  c      = strtol(hex, &endP, 16);
 
-      if ((*endP != 0) || (c == 0))
+      if ((isxdigit((unsigned char) hex[0]) == 0) || (*endP != 0) || (c == 0))         // strtol takes a sign, and spaces
         return false;
 
       text[n++] = (char) c;
@@ -3099,7 +3313,7 @@ int opcuaTransportCall(OpcuaConn* cnP, const char* url, const char* executionId,
     return BRIDGE_NOT_FOUND;
   }
 
-  Op* opP = (Op*) calloc(1, sizeof(Op));
+  Op* opP = opNew(OpCall, url);
 
   if (opP == NULL)
   {
@@ -3108,22 +3322,20 @@ int opcuaTransportCall(OpcuaConn* cnP, const char* url, const char* executionId,
     return BRIDGE_ERR;
   }
 
-  opP->type        = OpCall;
-  opP->endpoint    = strdup(url);
   opP->json        = (inputJson != NULL) ? strdup(inputJson) : NULL;
   opP->executionId = strdup(executionId);
   opP->objectId    = objectId;
   opP->methodId    = methodId;
-  UA_Variant_init(&opP->value);
+
+  if ((opP->executionId == NULL) || ((inputJson != NULL) && (opP->json == NULL)))
+  {
+    opFree(opP);
+    return BRIDGE_ERR;
+  }
 
   pthread_mutex_lock(&cnP->mutex);
 
-  if (cnP->opsTail == NULL)
-    cnP->opsHead = opP;
-  else
-    cnP->opsTail->next = opP;
-
-  cnP->opsTail = opP;
+  opQueue(cnP, opP);
 
   pthread_mutex_unlock(&cnP->mutex);
   return BRIDGE_OK;
@@ -3170,6 +3382,37 @@ void opcuaTransportCallFunc(OpcuaCallFunc callF)
 
 // -----------------------------------------------------------------------------
 //
+// writeQueue - a value, as the node's DataType (NULL: none a value converts to), for the client's thread to write
+//
+static int writeQueue(OpcuaConn* cnP, const char* endpoint, const char* json, const UA_DataType* typeP)
+{
+  UA_Variant value;
+
+  UA_Variant_init(&value);
+
+  if ((typeP == NULL) || (jsonToVariant(json, typeP, &value) == false))
+    return BRIDGE_BAD_INPUT;
+
+  Op* opP = opNew(OpWrite, endpoint);
+
+  if (opP == NULL)
+  {
+    UA_Variant_clear(&value);
+    return BRIDGE_ERR;
+  }
+
+  opP->value = value;                                 // the data moves over
+
+  pthread_mutex_lock(&cnP->mutex);
+  opQueue(cnP, opP);
+  pthread_mutex_unlock(&cnP->mutex);
+  return BRIDGE_OK;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // opcuaTransportSend -
 //
 int opcuaTransportSend(OpcuaConn* cnP, const char* endpoint, const char* json)
@@ -3191,22 +3434,16 @@ int opcuaTransportSend(OpcuaConn* cnP, const char* endpoint, const char* json)
       return BRIDGE_NOT_FOUND;
     }
 
-    const UA_DataType* typeP    = mvP->dataType;
-    bool               writable = mvP->writable;
+    const UA_DataType* typeP     = mvP->dataType;
+    bool               writable  = mvP->writable;
+    bool               connected = cnP->connected;
 
     pthread_mutex_unlock(&cnP->mutex);
 
     if (writable == false)
       return BRIDGE_UNSUPPORTED;                      // read-only at the server: nothing to send it with
 
-    UA_Variant value;
-    UA_Variant_init(&value);
-
-    if ((typeP == NULL) || (jsonToVariant(json, typeP, &value) == false))
-      return BRIDGE_BAD_INPUT;
-
-    opPush(cnP, OpWrite, endpoint, &value, strdup(json));
-    return BRIDGE_OK;
+    return (connected == true) ? writeQueue(cnP, endpoint, json, typeP) : BRIDGE_ERR;
   }
 
   if ((eP->kind == EndpointModel) || (eP->refused == true))
@@ -3215,7 +3452,7 @@ int opcuaTransportSend(OpcuaConn* cnP, const char* endpoint, const char* json)
     return BRIDGE_BAD_INPUT;
   }
 
-  if ((eP->ready == false) || (eP->dataType == NULL))
+  if ((cnP->connected == false) || (eP->ready == false) || (eP->dataType == NULL))
   {
     pthread_mutex_unlock(&cnP->mutex);
     return BRIDGE_ERR;                                // not connected, or not read yet
@@ -3225,14 +3462,7 @@ int opcuaTransportSend(OpcuaConn* cnP, const char* endpoint, const char* json)
 
   pthread_mutex_unlock(&cnP->mutex);
 
-  UA_Variant value;
-  UA_Variant_init(&value);
-
-  if (jsonToVariant(json, typeP, &value) == false)
-    return BRIDGE_BAD_INPUT;
-
-  opPush(cnP, OpWrite, endpoint, &value, strdup(json));
-  return BRIDGE_OK;
+  return writeQueue(cnP, endpoint, json, typeP);
 }
 
 
@@ -3245,43 +3475,32 @@ int opcuaTransportInventory(OpcuaConn* cnP, const char* from, int depth, int tim
 {
   *jsonP = NULL;
 
-  if (cnP->connected == false)
+  if (isConnected(cnP) == false)
   {
     notConnected(cnP, errBuf, errBufLen);
     return BRIDGE_ERR;
   }
 
   InventoryReq* reqP = (InventoryReq*) calloc(1, sizeof(InventoryReq));
+  Op*           opP  = opNew(OpInventory, NULL);
 
-  if (reqP == NULL)
+  if ((reqP == NULL) || (opP == NULL) || ((from != NULL) && ((reqP->from = strdup(from)) == NULL)))
+  {
+    if (reqP != NULL) free(reqP);
+    if (opP != NULL)  opFree(opP);
+    snprintf(errBuf, errBufLen, "out of memory");
     return BRIDGE_ERR;
+  }
 
-  reqP->from  = (from != NULL) ? strdup(from) : NULL;
   reqP->depth = (depth < 0) ? 0 : ((depth > 5) ? 5 : depth);    // at most 5 levels at once: a tool asks again below
   reqP->r     = BRIDGE_ERR;
   pthread_cond_init(&reqP->cond, NULL);
 
-  Op* opP = (Op*) calloc(1, sizeof(Op));
-
-  if (opP == NULL)
-  {
-    free(reqP->from);
-    pthread_cond_destroy(&reqP->cond);
-    free(reqP);
-    return BRIDGE_ERR;
-  }
-
-  opP->type = OpInventory;
   opP->invP = reqP;
-  UA_Variant_init(&opP->value);
 
   pthread_mutex_lock(&cnP->mutex);
 
-  if (cnP->opsTail == NULL)
-    cnP->opsHead = opP;
-  else
-    cnP->opsTail->next = opP;
-  cnP->opsTail = opP;
+  opQueue(cnP, opP);
 
   //
   // Waited for, up to timeoutMs - past it the request is left to the client's thread to free

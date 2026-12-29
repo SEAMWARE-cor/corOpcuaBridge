@@ -450,9 +450,6 @@ static int connChannelAdd(OpcuaConn* cnP, const char* bridgeName, const char* en
     if (r == BRIDGE_OK)
       return BRIDGE_OK;
 
-    if (why == NULL)
-      why = "the transport would not carry it";
-
     COR_E("opcua '%s': '%s': %s", bridgeName, endpoint, why);
     channelRefused(bridgeName, endpoint, why);
     return r;
