@@ -20,7 +20,7 @@
 //
 #include <stdio.h>                                    // fopen, fread, fseek, ftell
 #include <stdlib.h>                                   // malloc, free
-#include <string.h>                                   // strcmp, strlen, strncmp
+#include <string.h>                                   // strcmp, strcspn, strlen, strncmp
 
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
@@ -152,10 +152,7 @@ static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureC
     fromFile[bs.length] = 0;
     UA_ByteString_clear(&bs);
 
-    size_t len = strlen(fromFile);
-
-    while ((len > 0) && ((fromFile[len - 1] == '\n') || (fromFile[len - 1] == '\r')))
-      fromFile[--len] = 0;                            // the file's line end is not the password's
+    fromFile[strcspn(fromFile, "\r\n")] = 0;          // the password is the file's first line
 
     password = fromFile;
   }
@@ -178,6 +175,21 @@ static bool userConfigure(CorNode* userP, UA_ClientConfig* configP, bool secureC
   }
 
   return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// noPassword - the password of a private key that needs one, or of a file that is no key: there is none
+//
+// open62541's own asks for it on stdin: the broker would wait there, for a terminal nobody is at
+//
+static UA_StatusCode noPassword(UA_ClientConfig* configP, UA_ByteString* passwordP)
+{
+  (void) configP;
+  (void) passwordP;
+  return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
 }
 
 
@@ -318,6 +330,7 @@ bool opcuaSecurityConfigure(CorNode* serverP, UA_ClientConfig* configP, char* wh
 
   if (ok == true)
   {
+    configP->privateKeyPasswordCallback = noPassword;
     sc = UA_ClientConfig_setDefaultEncryption(configP, cert, key, trustV, ix, NULL, 0);
 
     if (sc != UA_STATUSCODE_GOOD)

@@ -61,7 +61,7 @@ echo "02. The wrong password - dormant, and why"
 echo "========================================="
 secureConfig SignAndEncrypt "[ \"$C/server.der\" ]" "$C/wrong-password"
 brokerStart
-sleep 1
+channelsAwait " dormant "
 channels | sed "s/$OPCUA_SERVER_PORT/PORT/"
 brokerStop
 echo
@@ -72,7 +72,7 @@ echo "03. A trust list without the server's certificate - dormant, and why"
 echo "===================================================================="
 secureConfig SignAndEncrypt "[ \"$C/other.der\" ]" "$C/password"
 brokerStart
-sleep 1
+channelsAwait " dormant "
 channels | sed "s/$OPCUA_SERVER_PORT/PORT/"
 brokerStop
 echo
@@ -83,7 +83,7 @@ echo "04. Security None against a server without it - dormant, and why"
 echo "================================================================"
 secureConfig None "[ \"$C/server.der\" ]" "$C/password"
 brokerStart
-sleep 1
+channelsAwait " dormant "
 channels | sed "s/$OPCUA_SERVER_PORT/PORT/"
 brokerStop
 echo

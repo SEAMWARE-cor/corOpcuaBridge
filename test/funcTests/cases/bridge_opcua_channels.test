@@ -10,6 +10,7 @@
 #         the attribute's observedAt
 #   out   a write to the attribute is a Write to the Variable, converted to its DataType; a value that does
 #         not fit the DataType is refused before anything is stored (400)
+#   (a String as it is: the JSON text's escapes are JSON's)
 #   echo  the bridge's own Write does not come back as a sample - samplesIn stays 1 (the initial value)
 #
 # A node the server does not have, and an endpoint that is no NodeId, are refused: the Channel stays,
@@ -80,8 +81,17 @@ echo
 echo
 
 
-echo "06. The server received two Writes, nothing else"
-echo "================================================"
+echo "06. PATCH name with quotes, a backslash and a line end in it - the server's String has them, not their escapes"
+echo "=============================================================================================================="
+attrPatch urn:ngsi-ld:Tank:T1 name '{"value": "Tank \"A\\B\"\n1"}'
+nameAwait() { local i; for ((i = 0; i < 100; i++)); do [ "$(wc -l < "$OPCUA_TEST_DIR/server.writes")" -ge 4 ] && return 0; sleep 0.1; done; }
+nameAwait
+echo
+echo
+
+
+echo "07. The server received three Writes, nothing else"
+echo "=================================================="
 deviceWrites
 echo
 echo
@@ -144,9 +154,16 @@ ns=2;s=Tank1.Nope dormant samplesIn=0 samplesOut=0 - the OPC UA server has no no
 ns=2;s=Tank1.Setpoint available samplesIn=1 samplesOut=1
 
 
-06. The server received two Writes, nothing else
-================================================
+06. PATCH name with quotes, a backslash and a line end in it - the server's String has them, not their escapes
+==============================================================================================================
+204
+
+
+07. The server received three Writes, nothing else
+==================================================
 ns=2;s=Tank1.Setpoint 70
 ns=2;s=Tank1.Name "Tank one"
+ns=2;s=Tank1.Name "Tank "A\B"
+1"
 
 

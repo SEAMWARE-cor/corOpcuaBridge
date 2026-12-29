@@ -379,6 +379,10 @@ curl localhost:1026/ngsi-ld/ex/v1/assetChannels
 | `... refused the connection (BadIdentityTokenRejected)` | no endpoint with this mode and policy, or the user token is not accepted on it | `mode`, `policy`, `user` - what the server offers |
 | `the OPC UA server has no node 'ns=2;s=...' (BadNodeIdUnknown)` | the NodeId is not in the server's address space | the NodeId - namespace indexes differ between servers |
 | `'...' is neither a Variable (a value) nor an Object (a model)` | a Method, an ObjectType, ... | name a Variable or an Object |
+| `the OPC UA server did not answer the read of 'ns=2;s=...' (BadTimeout)` | it may have the node - it did not say | asked again when the connection is made anew |
+| `the OPC UA server does not monitor 'ns=2;s=...' (...)` | the Variable cannot be subscribed to | the server's limit of monitored items, the Variable's access level |
+| `the model under 'ns=2;s=...' could not be read` | the server did not answer for one of its nodes: half a model is not taken in | the server, its load; asked again when the connection is made anew |
+| `the OPC UA server opc.tcp://... gives no subscription (BadTooManySubscriptions)` | connected, but no values can arrive | the server's limit of subscriptions and sessions |
 | `not an OPC UA NodeId (ns=<namespace>;i=<number>, ...)` | the endpoint is not a NodeId | the spelling |
 | `this bridge takes no channelInfo keys` | the channel has `channelInfo` | remove it |
 

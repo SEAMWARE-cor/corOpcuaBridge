@@ -124,6 +124,7 @@ echo "06. DELETE Channel P2L, then POST it again - carried again: a level change
 echo "=========================================================================================="
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$X/channels/urn:ngsi-ld:Channel:P2L"
 channelPost P2L "ns=2;s=Tank1.Level" urn:ngsi-ld:Tank:P2 level
+for i in $(seq 1 200); do bridgeChannels | grep -q "plc2 ns=2;s=Tank1.Level available samplesIn=1" && break; sleep 0.1; done     # the level as it is
 deviceSet "ns=2;s=Tank1.Level" 3.5 2026-10-17T10:00:10Z
 entityAwait urn:ngsi-ld:Tank:P2 level '"level": 3.5'
 bridgeChannels
@@ -231,7 +232,7 @@ call ns=2;s=P17.SetSpeed 12.5 true
 204
 201
 opcua ns=2;s=Tank1.Level available samplesIn=3 samplesOut=0
-plc2 ns=2;s=Tank1.Level available samplesIn=1 samplesOut=0
+plc2 ns=2;s=Tank1.Level available samplesIn=2 samplesOut=0
 plc2 ns=2;s=Tank1.Setpoint available samplesIn=1 samplesOut=1
 
 
@@ -239,7 +240,7 @@ plc2 ns=2;s=Tank1.Setpoint available samplesIn=1 samplesOut=1
 ======================================================================================================================
 204
 opcua ns=2;s=Tank1.Level available samplesIn=3 samplesOut=0
-plc2 ns=2;s=Tank1.Level dormant samplesIn=1 samplesOut=0 - the OPC UA server opc.tcp://localhost:14899 cannot be reached (BadConnectionRejected)
+plc2 ns=2;s=Tank1.Level dormant samplesIn=2 samplesOut=0 - the OPC UA server opc.tcp://localhost:14899 cannot be reached (BadConnectionRejected)
 plc2 ns=2;s=Tank1.Setpoint dormant samplesIn=1 samplesOut=1 - the OPC UA server opc.tcp://localhost:14899 cannot be reached (BadConnectionRejected)
 
 
