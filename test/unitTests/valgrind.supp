@@ -1,0 +1,7 @@
+# open62541 1.4 leaks a copy of a private key that it cannot read
+{
+   open62541-key-that-is-none
+   Memcheck:Leak
+   ...
+   fun:UA_PKI_decryptPrivateKey
+}

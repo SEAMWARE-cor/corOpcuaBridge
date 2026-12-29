@@ -14,3 +14,4 @@ test/funcTests/cases/*.name
 test/funcTests/cases/*.expect
 test/funcTests/cases/*.log
 test/opcuaTestServer
+obj/

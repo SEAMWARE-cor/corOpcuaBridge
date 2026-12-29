@@ -75,6 +75,14 @@ jobs:
           make clean
           make
 
+      - name: Unit tests - plain, sanitizers, valgrind
+        working-directory: stack/bridge
+        run: |
+          command -v valgrind > /dev/null || { apt-get update -qq && apt-get install -y -qq valgrind; }
+          make unit
+          make unit-san
+          make unit-valgrind
+
       - name: Build and install coraine
         working-directory: stack/coraine
         run: |
@@ -97,6 +105,15 @@ jobs:
         env:
           CORJSON: ${{ github.workspace }}/stack/corJson/bin/corJson
         run: make test CORTEST=../corLibs/bin/corTest
+
+      - name: Coverage - unit and functional tests together
+        working-directory: stack/bridge
+        env:
+          CORJSON: ${{ github.workspace }}/stack/corJson/bin/corJson
+        run: |
+          make -s coverage CORTEST=../corLibs/bin/corTest > coverage.txt
+          { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 coverage.txt
 
       - name: Keep what a failing test left
         if: failure()

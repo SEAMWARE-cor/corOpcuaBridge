@@ -6,7 +6,8 @@
 #
 # The broker does not wait for the OPC UA server: it starts without it, and the Channels say why nothing
 # arrives - dormant, the server cannot be reached. The client keeps trying; once the server is up, the
-# Channels are available and the values arrive.
+# Channels are available and the values arrive. A write while they are dormant is the broker's alone: stored,
+# not sent, and not kept for later.
 #
 --NAME--
 opcua bridge - a server that is not up: the Channels dormant and why, available once it is
@@ -20,7 +21,8 @@ mkdir -p "$OPCUA_TEST_DIR"
 cat > $OPCUA_TEST_DIR/bridges.json <<J
 { "opcua": { "server": { "url": "opc.tcp://localhost:$OPCUA_SERVER_PORT", "publishingIntervalMs": 100, "samplingIntervalMs": 50 },
              "ngsild": { "defaultEntity": false, "topics": {
-               "ns=2;s=Tank1.Level": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "level" } } } } }
+               "ns=2;s=Tank1.Level": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "level" },
+               "ns=2;s=Tank1.Setpoint": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "setpoint" } } } } }
 J
 brokerStart
 
@@ -37,7 +39,30 @@ echo "02. The server starts - the client connects, the Channel is available, the
 echo "========================================================================================"
 serverStart
 entityAwait urn:ngsi-ld:Tank:T1 level '"level": 1.5' 15
+entityAwait urn:ngsi-ld:Tank:T1 setpoint '"setpoint": 0' 15
 channels
+echo
+echo
+
+
+echo "03. The server stops - the Channels are dormant again; PATCH setpoint is stored, sent to nobody"
+echo "=============================================================================================="
+serverStop
+channelsAwait() { local i; for ((i = 0; i < 150; i++)); do [ "$(channels | grep -c "$1")" = 2 ] && return 0; sleep 0.1; done; channels >&2; }
+channelsAwait "dormant.*cannot be reached"
+attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 70}'
+entityGet urn:ngsi-ld:Tank:T1 setpoint keyValues
+echo
+echo
+
+
+echo "04. The server is back - the Write of 03 did not wait for it; the next one arrives"
+echo "===================================================================================="
+serverStart
+channelsAwait " available "
+attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 71}'
+deviceAwaitWrite "ns=2;s=Tank1.Setpoint" 71 > /dev/null
+deviceWrites
 echo
 echo
 
@@ -51,10 +76,28 @@ rm -f "${OPCUA_TEST_DIR:?}/bridges.json" "$OPCUA_TEST_DIR/server.cmd"
 01. No server - the Channel is dormant: the server cannot be reached
 ====================================================================
 ns=2;s=Tank1.Level dormant samplesIn=0 samplesOut=0 - the OPC UA server opc.tcp://localhost:14840 cannot be reached (BadConnectionRejected)
+ns=2;s=Tank1.Setpoint dormant samplesIn=0 samplesOut=0 - the OPC UA server opc.tcp://localhost:14840 cannot be reached (BadConnectionRejected)
 
 
 02. The server starts - the client connects, the Channel is available, the level arrives
 ========================================================================================
 ns=2;s=Tank1.Level available samplesIn=1 samplesOut=0
+ns=2;s=Tank1.Setpoint available samplesIn=1 samplesOut=0
+
+
+03. The server stops - the Channels are dormant again; PATCH setpoint is stored, sent to nobody
+==============================================================================================
+204
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "setpoint": 70,
+  "type": "Tank"
+}
+
+
+04. The server is back - the Write of 03 did not wait for it; the next one arrives
+====================================================================================
+204
+ns=2;s=Tank1.Setpoint 71
 
 
