@@ -887,9 +887,10 @@ static bool browseAll(OpcuaConn* cnP, const UA_NodeId* nodeIdP, UA_BrowseResult*
   UA_BrowseResponse_clear(&response);
 
   //
-  // A server that returns references a page at a time: the rest, one page after the other
+  // A server that returns references a page at a time: the rest, one page after the other. All of them, or it is a failure:
+  // a model without some of its nodes is another model
   //
-  while (resultP->continuationPoint.length > 0)
+  for (int page = 0; resultP->continuationPoint.length > 0; page++)
   {
     UA_BrowseNextRequest next;
     UA_BrowseNextRequest_init(&next);
@@ -898,32 +899,46 @@ static bool browseAll(OpcuaConn* cnP, const UA_NodeId* nodeIdP, UA_BrowseResult*
     next.continuationPointsSize = 1;
 
     UA_BrowseNextResponse nextResponse = UA_Client_Service_browseNext(cnP->client, next);
+    UA_BrowseResult*      pageP        = (nextResponse.resultsSize == 1) ? &nextResponse.results[0] : NULL;
+    bool                  ok           = (nextResponse.responseHeader.serviceResult == UA_STATUSCODE_GOOD) && (pageP != NULL) && (pageP->statusCode == UA_STATUSCODE_GOOD) &&
+                                         (page < WALK_NODES_MAX) && (cnP->stopping == false);       // a server that always has one more
 
     UA_ByteString_clear(&resultP->continuationPoint);
 
-    if ((nextResponse.responseHeader.serviceResult != UA_STATUSCODE_GOOD) || (nextResponse.resultsSize != 1))
+    //
+    // A page may have nothing in it - its array is then no memory to free or to grow (UA_EMPTY_ARRAY_SENTINEL), as the first one's may be
+    //
+    if ((ok == true) && (pageP->referencesSize > 0))
     {
-      UA_BrowseNextResponse_clear(&nextResponse);
-      break;
+      size_t total = resultP->referencesSize + pageP->referencesSize;
+      void*  refs  = UA_realloc((resultP->referencesSize > 0) ? resultP->references : NULL, total * sizeof(UA_ReferenceDescription));
+
+      if (refs != NULL)
+      {
+        resultP->references = (UA_ReferenceDescription*) refs;
+        memcpy(&resultP->references[resultP->referencesSize], pageP->references, pageP->referencesSize * sizeof(UA_ReferenceDescription));
+        resultP->referencesSize = total;
+        UA_free(pageP->references);                   // moved: the references' members now belong to resultP
+        pageP->references     = NULL;
+        pageP->referencesSize = 0;
+      }
+      else
+        ok = false;
     }
 
-    UA_BrowseResult* pageP = &nextResponse.results[0];
-    size_t           total = resultP->referencesSize + pageP->referencesSize;
-    void*            refs  = UA_realloc(resultP->references, total * sizeof(UA_ReferenceDescription));
-
-    if (refs != NULL)
+    if (ok == true)
     {
-      resultP->references = (UA_ReferenceDescription*) refs;
-      memcpy(&resultP->references[resultP->referencesSize], pageP->references, pageP->referencesSize * sizeof(UA_ReferenceDescription));
-      resultP->referencesSize = total;
-      UA_free(pageP->references);                     // moved: the references' members now belong to resultP
-      pageP->references     = NULL;
-      pageP->referencesSize = 0;
+      resultP->continuationPoint = pageP->continuationPoint;
+      UA_ByteString_init(&pageP->continuationPoint);
     }
 
-    resultP->continuationPoint = pageP->continuationPoint;
-    UA_ByteString_init(&pageP->continuationPoint);
     UA_BrowseNextResponse_clear(&nextResponse);
+
+    if (ok == false)
+    {
+      UA_BrowseResult_clear(resultP);
+      return false;
+    }
   }
 
   return true;
@@ -2302,9 +2317,9 @@ static void disconnected(OpcuaConn* cnP)
 {
   connectedSet(cnP, false);
   cnP->subscriptionId = 0;
+  UA_Client_disconnect(cnP->client);                  // the items' contexts after it: what the server had sent already is still taken in there
   itemsClear(cnP);
   nameCacheClear(cnP);
-  UA_Client_disconnect(cnP->client);
 }
 
 
